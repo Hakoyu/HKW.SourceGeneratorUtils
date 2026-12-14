@@ -239,4 +239,151 @@ public sealed class AttributeAndObjectGenerateInfoTests
         };
         Assert.Throws<InvalidOperationException>(() => badEnum.ToString());
     }
+
+    [TestMethod]
+    public void ObjectGenerateInfo_InvalidGenerateTypeCombinations_ShouldFailBeforeWriting()
+    {
+        ObjectGenerateInfo[] invalid =
+        [
+            new("C", ObjectGenerateType.StaticClass)
+            {
+                PrimaryConstructorParams = [new ParameterGenerateInfo("int", "x")],
+            },
+            new("C", ObjectGenerateType.StaticPartialClass)
+            {
+                PrimaryConstructorParams = [new ParameterGenerateInfo("int", "x")],
+            },
+            new("C", ObjectGenerateType.StaticClass) { PrimaryConstructorParams = [] },
+            new("I", ObjectGenerateType.Interface)
+            {
+                PrimaryConstructorParams = [new ParameterGenerateInfo("int", "x")],
+            },
+            new("I", ObjectGenerateType.PartialInterface)
+            {
+                PrimaryConstructorParams = [new ParameterGenerateInfo("int", "x")],
+            },
+            new("E", ObjectGenerateType.Enum) { IsNew = true, EnumMembers = ["A"] },
+            new("E", ObjectGenerateType.Enum) { IsFile = true, EnumMembers = ["A"] },
+            new("E", ObjectGenerateType.Enum) { IsUnsafe = true, EnumMembers = ["A"] },
+            new("E", ObjectGenerateType.Enum)
+            {
+                PrimaryConstructorParams = [new ParameterGenerateInfo("int", "x")],
+                EnumMembers = ["A"],
+            },
+            new("E", ObjectGenerateType.Enum) { Inherits = ["byte", "int"], EnumMembers = ["A"] },
+        ];
+        using var output = new StringWriter();
+        using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+        foreach (var obj in invalid)
+        {
+            obj.Accessibility = Accessibility.Public;
+            var error = Assert.Throws<InvalidOperationException>(() => obj.WriteTo(writer));
+            StringAssert.Contains(error.Message, "'" + obj.Name + "'");
+            Assert.AreEqual(string.Empty, output.ToString());
+        }
+
+        // 既有有效组合不受影响
+        var validSource = string.Join(
+            Environment.NewLine,
+            new ObjectGenerateInfo("ValidStatic", ObjectGenerateType.StaticClass)
+            {
+                Accessibility = Accessibility.Public,
+            }.ToString(),
+            new ObjectGenerateInfo("ValidInterface", ObjectGenerateType.Interface)
+            {
+                Accessibility = Accessibility.Public,
+            }.ToString(),
+            new ObjectGenerateInfo("ValidEnum", ObjectGenerateType.Enum)
+            {
+                Accessibility = Accessibility.Public,
+                Inherits = ["byte"],
+                EnumMembers = ["A = 1"],
+            }.ToString()
+        );
+        var compilation = TestHelper.CreateCompilation("ValidObjects", validSource);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void ObjectGenerateInfo_InterfaceAndStaticClassInstanceConstructors_ShouldFail_StaticCtorShouldCompile()
+    {
+        ObjectGenerateInfo[] invalid =
+        [
+            new("I", ObjectGenerateType.Interface)
+            {
+                Constructors = [new ConstructorGenerateInfo("I")],
+            },
+            new("I", ObjectGenerateType.PartialInterface)
+            {
+                Constructors = [new ConstructorGenerateInfo("I")],
+            },
+            new("C", ObjectGenerateType.StaticClass)
+            {
+                Constructors = [new ConstructorGenerateInfo("C")],
+            },
+            new("C", ObjectGenerateType.StaticPartialClass)
+            {
+                Constructors = [new ConstructorGenerateInfo("C")],
+            },
+        ];
+        using var output = new StringWriter();
+        using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+        foreach (var obj in invalid)
+        {
+            obj.Accessibility = Accessibility.Public;
+            var error = Assert.Throws<InvalidOperationException>(() => obj.WriteTo(writer));
+            StringAssert.Contains(error.Message, "cannot declare instance constructors");
+            Assert.AreEqual(string.Empty, output.ToString());
+        }
+
+        // 静态构造函数在静态类与接口中合法 (CS0710/CS0526 仅限制实例构造函数), 不应被一并拒绝
+        var staticClassWithStaticCtor = new ObjectGenerateInfo(
+            "StaticWithCtor",
+            ObjectGenerateType.StaticClass
+        )
+        {
+            Accessibility = Accessibility.Public,
+            Constructors = [new ConstructorGenerateInfo("StaticWithCtor") { IsStatic = true }],
+        };
+        var interfaceWithStaticCtor = new ObjectGenerateInfo(
+            "IWithCtor",
+            ObjectGenerateType.Interface
+        )
+        {
+            Accessibility = Accessibility.Public,
+            Constructors = [new ConstructorGenerateInfo("IWithCtor") { IsStatic = true }],
+        };
+        var source =
+            staticClassWithStaticCtor.ToString() + "\n" + interfaceWithStaticCtor.ToString();
+        var compilation = TestHelper.CreateCompilation("StaticCtorObjects", source);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void ObjectGenerateInfo_EnumEmptyPrimaryConstructorParams_ShouldCompileWithoutParameterList()
+    {
+        var @enum = new ObjectGenerateInfo("EmptyCtorEnum", ObjectGenerateType.Enum)
+        {
+            Accessibility = Accessibility.Public,
+            EnumMembers = ["A", "B = 2"],
+            PrimaryConstructorParams = [],
+        };
+        var generated = @enum.ToString();
+        StringAssert.Contains(generated, "public enum EmptyCtorEnum");
+        Assert.IsFalse(generated.Contains("EmptyCtorEnum(", StringComparison.Ordinal));
+        var compilation = TestHelper.CreateCompilation("EnumEmptyPrimaryCtor", generated);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
 }

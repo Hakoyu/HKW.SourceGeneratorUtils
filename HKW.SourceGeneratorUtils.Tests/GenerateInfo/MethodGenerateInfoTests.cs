@@ -1,6 +1,8 @@
-﻿using HKW.SourceGeneratorUtils;
+using HKW.SourceGeneratorUtils;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace HKW.SourceGeneratorUtilsTest;
 
@@ -262,7 +264,13 @@ public sealed class MethodGenerateInfoTests
             IsAsync = true,
             ExpressionBody = "await System.Threading.Tasks.Task.Yield()",
         };
-        TestHelper.CompileAndLoad(
+        StringAssert.Contains(empty.ToString(), "partial void Run()");
+        var ordinaryText = ordinary.ToString();
+        StringAssert.Contains(ordinaryText, "async System.Threading.Tasks.Task Work()");
+        StringAssert.Contains(ordinaryText, "=> await System.Threading.Tasks.Task.Yield();");
+        // 空白 Contents 不视为方法体, ExpressionBody 优先输出为表达式体而非块体
+        Assert.IsFalse(ordinaryText.Contains("{"), ordinaryText);
+        using var scope = TestHelper.CompileAndLoadCollectible(
             "MethodBodies",
             $$"""
             partial class Worker
@@ -273,6 +281,18 @@ public sealed class MethodGenerateInfoTests
             }
             """
         );
+        var worker = scope.Assembly.GetType("Worker")!;
+        var run = worker.GetMethod(
+            "Run",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public
+        );
+        var work = worker.GetMethod(
+            "Work",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public
+        );
+        Assert.IsNotNull(run);
+        Assert.IsNotNull(work);
+        Assert.IsTrue(work.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false));
     }
 
     [TestMethod]
@@ -351,6 +371,46 @@ public sealed class MethodGenerateInfoTests
             IsUnsafe = true,
         };
         Assert.AreEqual(4, TestHelper.MethodCompilation<int>(unsafeMethod));
+    }
+
+    [TestMethod]
+    public void MethodGenerateInfo_NewWithOverride_ShouldFail_AndNewMethodShouldCompile()
+    {
+        var invalid = new MethodGenerateInfo("void", "Run")
+        {
+            Accessibility = Accessibility.Public,
+            IsNew = true,
+            GenerateType = MethodGenerateType.Override,
+        };
+        using var output = new StringWriter();
+        using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+        var error = Assert.Throws<InvalidOperationException>(() => invalid.WriteTo(writer));
+        Assert.AreEqual("Method 'Run' cannot be both new and override.", error.Message);
+        Assert.AreEqual(string.Empty, output.ToString());
+
+        var newMethod = new MethodGenerateInfo("void", "Run")
+        {
+            Accessibility = Accessibility.Public,
+            IsNew = true,
+        };
+        var source = $$"""
+            public class BaseType
+            {
+                public void Run() { }
+            }
+
+            public class DerivedType : BaseType
+            {
+                {{newMethod}}
+            }
+            """;
+        StringAssert.Contains(newMethod.ToString(), "public new void Run()");
+        var compilation = TestHelper.CreateCompilation("NewMethod", source);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
     }
 }
 #pragma warning restore S6562

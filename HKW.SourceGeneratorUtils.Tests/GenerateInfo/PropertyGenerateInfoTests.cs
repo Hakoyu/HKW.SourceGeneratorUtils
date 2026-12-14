@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using HKW.SourceGeneratorUtils;
 using Microsoft.CodeAnalysis;
 
@@ -89,7 +89,22 @@ public sealed class PropertyGenerateInfoTests
                 Accessibility = Accessibility.Protected,
             },
         };
-        TestHelper.CompileAndLoad("AbstractAuto", $"abstract class Base {{ {property} }}");
+        var code = property.ToString();
+        StringAssert.Contains(code, "public abstract int Value");
+        StringAssert.Contains(code, "get;");
+        StringAssert.Contains(code, "protected init;");
+        using var scope = TestHelper.CompileAndLoadCollectible(
+            "AbstractAuto",
+            $"abstract class Base {{ {property} }}"
+        );
+        var prop = scope.Assembly.GetType("Base")!.GetProperty("Value")!;
+        Assert.IsNotNull(prop);
+        var getter = prop.GetGetMethod(nonPublic: true)!;
+        var initAccessor = prop.GetSetMethod(nonPublic: true)!;
+        Assert.IsTrue(getter.IsAbstract);
+        Assert.IsTrue(initAccessor.IsAbstract);
+        Assert.IsTrue(getter.IsPublic);
+        Assert.IsTrue(initAccessor.IsFamily);
     }
 
     [TestMethod]
@@ -241,6 +256,30 @@ public sealed class PropertyGenerateInfoTests
         var derived = asm.GetType("DerivedType")!;
         Assert.IsNotNull(derived.GetProperty("Value"));
         Assert.IsNotNull(derived.GetProperty("Title"));
+
+        var abstractText = abstractProp.ToString();
+        StringAssert.Contains(abstractText, "public abstract int Value");
+        StringAssert.Contains(abstractText, "get;");
+        var overrideText = overrideProp.ToString();
+        StringAssert.Contains(overrideText, "public sealed override int Value");
+        StringAssert.Contains(overrideText, "=> 123;");
+        var requiredText = requiredProp.ToString();
+        StringAssert.Contains(requiredText, "public required string Title");
+        StringAssert.Contains(requiredText, "init;");
+
+        var baseProperty = asm.GetType("BaseType")!.GetProperty("Value")!;
+        Assert.IsTrue(baseProperty.GetMethod!.IsAbstract);
+        Assert.IsNull(baseProperty.SetMethod);
+        var overrideProperty = derived.GetProperty("Value")!;
+        Assert.IsTrue(overrideProperty.GetMethod!.IsFinal);
+        Assert.IsTrue(overrideProperty.GetMethod.IsVirtual);
+        Assert.AreSame(baseProperty.GetMethod, overrideProperty.GetMethod.GetBaseDefinition());
+        var requiredProperty = derived.GetProperty("Title")!;
+        Assert.IsTrue(
+            requiredProperty
+                .GetCustomAttributes(inherit: false)
+                .Any(attribute => attribute.GetType().Name == "RequiredMemberAttribute")
+        );
     }
 
     [TestMethod]
@@ -434,6 +473,433 @@ public sealed class PropertyGenerateInfoTests
                 IsRequired = true,
             }.ToString()
         );
+    }
+
+    [TestMethod]
+    public void DefaultInitializer_ShouldRequireAtLeastOneAutoImplementedAccessor()
+    {
+        static void AssertInvalid(PropertyGenerateInfo property, string expectedReason)
+        {
+            property.Accessibility = Accessibility.Public;
+            using var output = new StringWriter();
+            using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+            var error = Assert.Throws<InvalidOperationException>(() => property.WriteTo(writer));
+            StringAssert.Contains(error.Message, "'" + property.Name + "'");
+            StringAssert.Contains(error.Message, expectedReason);
+            Assert.AreEqual(string.Empty, output.ToString());
+        }
+
+        AssertInvalid(
+            new PropertyGenerateInfo(
+                "int",
+                "Value",
+                PropertyGetMethodGenerateInfo.Block("return 1;")
+            )
+            {
+                Default = "5",
+            },
+            "Default"
+        );
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", PropertyGetMethodGenerateInfo.Expression("1"))
+            {
+                Default = "5",
+            },
+            "Default"
+        );
+        // 两个已定义访问器均为自定义实现时没有任何自动访问器 (CS8050), 仍拒绝
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new("return 1;"))
+            {
+                SetMethod = PropertySetMethodGenerateInfo.Block("value = 0;"),
+                Default = "5",
+            },
+            "Default"
+        );
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value")
+            {
+                SetMethod = PropertySetMethodGenerateInfo.Block("value = 0;"),
+                Default = "5",
+            },
+            "Default"
+        );
+
+        // 正面: 至少一个已定义访问器为自动实现即符合 C# 规则, 混合访问器 + 初始化器可编译且行为正确
+        var autoProp = new PropertyGenerateInfo(
+            "int",
+            "Value",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Public,
+            SetMethod = PropertySetMethodGenerateInfo.Auto(),
+            Default = "5",
+        };
+        Assert.AreEqual(5, TestHelper.PropertyCompilation<int>(autoProp));
+
+        var autoInitProp = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            InitMethod = new(";"),
+            Default = "5",
+        };
+        Assert.AreEqual(5, TestHelper.PropertyCompilation<int>(autoInitProp));
+
+        // get 自动 + set 块体: { get; set { ... } } = 5
+        var autoGetBlockSet = new PropertyGenerateInfo(
+            "int",
+            "Value",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Public,
+            SetMethod = PropertySetMethodGenerateInfo.Block("value = 0;"),
+            Default = "5",
+        };
+        StringAssert.Contains(autoGetBlockSet.ToString(), "get;");
+        StringAssert.Contains(autoGetBlockSet.ToString(), "set");
+        Assert.AreEqual(5, TestHelper.PropertyCompilation<int>(autoGetBlockSet));
+
+        // get 块体 + set 自动: { get { return 1; } set; } = 5
+        var blockGetAutoSet = new PropertyGenerateInfo("int", "Value", new("return 1;"))
+        {
+            Accessibility = Accessibility.Public,
+            SetMethod = PropertySetMethodGenerateInfo.Auto(),
+            Default = "5",
+        };
+        Assert.AreEqual(1, TestHelper.PropertyCompilation<int>(blockGetAutoSet));
+
+        // get 自动 + init 块体: { get; init { ... } } = 5
+        var autoGetBlockInit = new PropertyGenerateInfo(
+            "int",
+            "Value",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Public,
+            InitMethod = PropertyInitMethodGenerateInfo.Block("System.GC.KeepAlive(value);"),
+            Default = "5",
+        };
+        Assert.AreEqual(5, TestHelper.PropertyCompilation<int>(autoGetBlockInit));
+
+        // 仅有 get 自动访问器: { get; } = 5
+        var autoGetOnly = new PropertyGenerateInfo(
+            "int",
+            "Value",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Public,
+            Default = "5",
+        };
+        Assert.AreEqual(5, TestHelper.PropertyCompilation<int>(autoGetOnly));
+    }
+
+    [TestMethod]
+    public void RequiredProperty_ShouldValidateExpressionBodyAccessorsAndSetterAccessibility()
+    {
+        static void AssertInvalid(PropertyGenerateInfo property, string expectedReason)
+        {
+            property.Accessibility = Accessibility.Public;
+            using var output = new StringWriter();
+            using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+            var error = Assert.Throws<InvalidOperationException>(() => property.WriteTo(writer));
+            StringAssert.Contains(error.Message, "'" + property.Name + "'");
+            StringAssert.Contains(error.Message, expectedReason);
+            Assert.AreEqual(string.Empty, output.ToString());
+        }
+
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value") { IsRequired = true, ExpressionBody = "1" },
+            "ExpressionBody"
+        );
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", PropertyGetMethodGenerateInfo.Auto())
+            {
+                IsRequired = true,
+            },
+            "SetMethod or InitMethod"
+        );
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new(";"))
+            {
+                IsRequired = true,
+                SetMethod = new(";") { Accessibility = Accessibility.Private },
+            },
+            "less accessible"
+        );
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new(";"))
+            {
+                IsRequired = true,
+                InitMethod = new(";") { Accessibility = Accessibility.Internal },
+            },
+            "less accessible"
+        );
+
+        var requiredSet = new PropertyGenerateInfo("int", "RequiredSet", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            IsRequired = true,
+            SetMethod = new(";"),
+        };
+        var requiredInit = new PropertyGenerateInfo("int", "RequiredInit", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            IsRequired = true,
+            InitMethod = new(";"),
+        };
+        var source = $$"""
+            public class Holder
+            {
+                {{requiredSet}}
+                {{requiredInit}}
+            }
+            """;
+        StringAssert.Contains(source, "public required int RequiredSet");
+        StringAssert.Contains(source, "public required int RequiredInit");
+        var compilation = TestHelper.CreateCompilation("RequiredProperties", source);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void AccessorAccessibility_ShouldValidateBothAccessorsAndRestrictionOrder()
+    {
+        static void AssertInvalid(PropertyGenerateInfo property, string expectedReason)
+        {
+            using var output = new StringWriter();
+            using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+            var error = Assert.Throws<InvalidOperationException>(() => property.WriteTo(writer));
+            StringAssert.Contains(error.Message, "'" + property.Name + "'");
+            StringAssert.Contains(error.Message, expectedReason);
+            Assert.AreEqual(string.Empty, output.ToString());
+        }
+
+        // private 属性 + public set (CS0273)
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new(";"))
+            {
+                Accessibility = Accessibility.Private,
+                SetMethod = new(";") { Accessibility = Accessibility.Public },
+            },
+            "more restrictive"
+        );
+        // 仅 getter 带访问器修饰符 (CS0276)
+        var singleGetter = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+        };
+        singleGetter.GetMethod!.Accessibility = Accessibility.Protected;
+        AssertInvalid(singleGetter, "both get and set/init accessors");
+        // internal 属性 + protected setter 可访问域不可比较 (CS0273)
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new(";"))
+            {
+                Accessibility = Accessibility.Internal,
+                SetMethod = new(";") { Accessibility = Accessibility.Protected },
+            },
+            "more restrictive"
+        );
+        // 两个访问器同时指定可访问性 (CS0274)
+        var bothExplicit = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            SetMethod = new(";"),
+        };
+        bothExplicit.GetMethod!.Accessibility = Accessibility.Internal;
+        bothExplicit.SetMethod!.Accessibility = Accessibility.Private;
+        AssertInvalid(bothExplicit, "both accessors");
+        // 显式 private 属性 + private setter (CS0273)
+        AssertInvalid(
+            new PropertyGenerateInfo("int", "Value", new(";"))
+            {
+                Accessibility = Accessibility.Private,
+                SetMethod = new(";") { Accessibility = Accessibility.Private },
+            },
+            "more restrictive"
+        );
+
+        // 属性未设置 Accessibility (NotApplicable) 时不假定为 private: 跳过严格比较交由编译器或宿主判断,
+        // 接口默认 public 属性的 protected/internal set 与 protected init 为合法组合 (NEW-CORE-04)
+        var interfaceDefaults = new[]
+        {
+            new PropertyGenerateInfo("int", "P", PropertyGetMethodGenerateInfo.Auto())
+            {
+                SetMethod = new(";") { Accessibility = Accessibility.Protected },
+            },
+            new PropertyGenerateInfo("int", "Q", PropertyGetMethodGenerateInfo.Auto())
+            {
+                SetMethod = new(";") { Accessibility = Accessibility.Internal },
+            },
+            new PropertyGenerateInfo("int", "R", PropertyGetMethodGenerateInfo.Auto())
+            {
+                InitMethod = new(";") { Accessibility = Accessibility.Protected },
+            },
+        };
+        var interfaceSource =
+            "public interface I\n{\n"
+            + string.Join("\n", interfaceDefaults.Select(property => property.ToString()))
+            + "\n}\n";
+        StringAssert.Contains(interfaceSource, "int P");
+        StringAssert.Contains(interfaceSource, "protected set;");
+        StringAssert.Contains(interfaceSource, "internal set;");
+        StringAssert.Contains(interfaceSource, "protected init;");
+        var interfaceCompilation = TestHelper.CreateCompilation(
+            "InterfaceDefaultAccessibility",
+            interfaceSource
+        );
+        var interfaceErrors = interfaceCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(
+            0,
+            interfaceErrors.Length,
+            string.Join("; ", interfaceErrors.Select(e => e.GetMessage()))
+        );
+
+        // 单访问器修饰符限制 (CS0276) 在属性未设置 Accessibility 时仍然生效
+        var singleGetterImplicit = new PropertyGenerateInfo("int", "Value", new(";"));
+        singleGetterImplicit.GetMethod!.Accessibility = Accessibility.Protected;
+        AssertInvalid(singleGetterImplicit, "both get and set/init accessors");
+
+        // NotApplicable 属性 + private setter 不再由库拒绝, 交由编译器在隐式 private 属性场景报 CS0273
+        var implicitPrivate = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            SetMethod = new(";") { Accessibility = Accessibility.Private },
+        };
+        var implicitPrivateSource =
+            "public class ImplicitPrivateHost\n{\n" + implicitPrivate + "\n}\n";
+        var implicitPrivateCompilation = TestHelper.CreateCompilation(
+            "ImplicitPrivateAccessor",
+            implicitPrivateSource
+        );
+        Assert.IsTrue(
+            implicitPrivateCompilation.GetDiagnostics().Any(d => d.Id == "CS0273"),
+            string.Join("; ", implicitPrivateCompilation.GetDiagnostics().Select(d => d.ToString()))
+        );
+
+        // 正面: 访问器严格更受限; protected/internal 组合按可访问域偏序判断
+        var validProperties = new List<PropertyGenerateInfo>
+        {
+            new("int", "PublicPrivateSet", new(";"))
+            {
+                Accessibility = Accessibility.Public,
+                SetMethod = new(";") { Accessibility = Accessibility.Private },
+            },
+            new("int", "InternalPrivateSet", new(";"))
+            {
+                Accessibility = Accessibility.Internal,
+                SetMethod = new(";") { Accessibility = Accessibility.Private },
+            },
+            new("int", "PublicProtectedSet", new(";"))
+            {
+                Accessibility = Accessibility.Public,
+                SetMethod = new(";") { Accessibility = Accessibility.Protected },
+            },
+            new("int", "ProtectedInternalInternalSet", new(";"))
+            {
+                Accessibility = Accessibility.ProtectedOrInternal,
+                SetMethod = new(";") { Accessibility = Accessibility.Internal },
+            },
+            new("int", "ProtectedInternalProtectedSet", new(";"))
+            {
+                Accessibility = Accessibility.ProtectedOrInternal,
+                SetMethod = new(";") { Accessibility = Accessibility.Protected },
+            },
+        };
+        // C# 允许 public 属性的 getter 使用更受限的 internal 修饰符 (访问器可访问域严格更小)
+        var internalGetter = new PropertyGenerateInfo(
+            "int",
+            "PublicInternalGetter",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Public,
+            SetMethod = PropertySetMethodGenerateInfo.Auto(),
+        };
+        internalGetter.GetMethod!.Accessibility = Accessibility.Internal;
+        validProperties.Add(internalGetter);
+
+        var source =
+            "public class Holder\n{\n"
+            + string.Join("\n", validProperties.Select(property => property.ToString()))
+            + "\n}\n";
+        var compilation = TestHelper.CreateCompilation("AccessorAccessibility", source);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void RequiredProperty_PrivateVisibility_ShouldRecordCs9032ModelLimitation()
+    {
+        // 模型没有所属类型可访问性信息, 对 required + private 不新增抛错 (NEW-CORE-07 记录既有模型限制)
+        var privateRequired = new PropertyGenerateInfo(
+            "int",
+            "P",
+            PropertyGetMethodGenerateInfo.Auto()
+        )
+        {
+            Accessibility = Accessibility.Private,
+            SetMethod = PropertySetMethodGenerateInfo.Auto(),
+            IsRequired = true,
+        };
+        var generated = privateRequired.ToString();
+        StringAssert.Contains(generated, "private required int P");
+
+        // 放入 public/internal 包含类型时编译器报 CS9032: required 成员可见性不得低于包含类型
+        foreach (var host in new[] { "public class PublicHost", "internal class InternalHost" })
+        {
+            var source = host + "\n{\n    " + generated + "\n}\n";
+            var compilation = TestHelper.CreateCompilation("RequiredVisibility", source);
+            var diagnostics = compilation.GetDiagnostics();
+            Assert.IsTrue(
+                diagnostics.Any(d => d.Id == "CS9032" && d.Severity == DiagnosticSeverity.Error),
+                string.Join("; ", diagnostics.Select(d => d.ToString()))
+            );
+        }
+    }
+
+    [TestMethod]
+    public void PropertyGenerateInfo_NewWithOverride_ShouldFail_AndNewPropertyShouldCompile()
+    {
+        var invalid = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            IsNew = true,
+            GenerateType = PropertyGenerateType.Override,
+        };
+        using var output = new StringWriter();
+        using var writer = new System.CodeDom.Compiler.IndentedTextWriter(output);
+        var error = Assert.Throws<InvalidOperationException>(() => invalid.WriteTo(writer));
+        Assert.AreEqual("Property 'Value' cannot be both new and override.", error.Message);
+        Assert.AreEqual(string.Empty, output.ToString());
+
+        var newProperty = new PropertyGenerateInfo("int", "Value", new(";"))
+        {
+            Accessibility = Accessibility.Public,
+            IsNew = true,
+        };
+        var source =
+            "public class BaseType { public int Value { get; } }\n"
+            + "public class DerivedType : BaseType\n{\n    "
+            + newProperty.ToString()
+            + "\n}\n";
+        StringAssert.Contains(newProperty.ToString(), "public new int Value");
+        var compilation = TestHelper.CreateCompilation("NewProperty", source);
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
     }
 }
 #pragma warning restore S6562

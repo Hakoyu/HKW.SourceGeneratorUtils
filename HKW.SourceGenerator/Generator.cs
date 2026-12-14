@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.CodeDom.Compiler;
 using System.IO;
 using System.Text;
@@ -266,5 +266,5 @@ public class SourceGeneratorTestAttribute : Attribute
     /// <summary>
     /// 整数数组属性
     /// </summary>
-    public int[] Ints { get; set; } = [];
+    public int[] Ints { get; set; } = Array.Empty<int>();
 }

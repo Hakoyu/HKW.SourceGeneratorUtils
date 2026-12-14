@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using HKW.SourceGenerator;
 using HKW.SourceGeneratorUtils;
 using Microsoft.CodeAnalysis;
@@ -412,6 +413,144 @@ public sealed class IncrementalGeneratorTestingTests
     }
 
     [TestMethod]
+    public void VerifyIncrementalCaching_ShouldCheckObjectGraphByDefaultAndForEmptyTrackedSteps()
+    {
+        // 默认 (trackedStepNames=null) 也检查自定义跟踪步骤泄漏
+        var defaultEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new LocationLeakingGenerator(),
+                ["class A {}"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(defaultEx.Message, "Location");
+        StringAssert.Contains(defaultEx.Message, "LeakingStep");
+        StringAssert.Contains(defaultEx.Message, "LeakedLocation");
+
+        // 空集合与 null 同等处理, 同样执行对象图检查
+        var emptyEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new LocationLeakingGenerator(),
+                ["class A {}"],
+                trackedStepNames: [],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(emptyEx.Message, "Location");
+
+        // checkObjectGraphForRoslynTypes=false 仍可关闭对象图检查
+        TestHelper.VerifyIncrementalCaching(
+            new LocationLeakingGenerator(),
+            ["class A {}"],
+            checkObjectGraphForRoslynTypes: false,
+            verifySameTreeEdit: false
+        );
+
+        // 正常生成器默认通过 (Roslyn 内置跟踪步骤不误报)
+        var attrReference = MetadataReference.CreateFromFile(
+            typeof(SourceGeneratorTestAttribute).Assembly.Location
+        );
+        var result = TestHelper.VerifyIncrementalCaching<Generator>(
+            [GeneratorInput],
+            additionalReferences: [attrReference],
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, result.GeneratedTrees.Length);
+
+        // 指定正常步骤时仍检查未在 trackedStepNames 中的默认跟踪步骤
+        var otherEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new GoodAndLeakingStepsGenerator(),
+                ["class A {}"],
+                trackedStepNames: ["GoodStep"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(otherEx.Message, "Location");
+        StringAssert.Contains(otherEx.Message, "LeakingStep");
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldDetectAdditionalRoslynTypesAndOutputInputLeaks()
+    {
+        // 跟踪模型持有 AdditionalText 子类
+        var additionalTextEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new AdditionalTextHoldingGenerator(),
+                ["class A {}"],
+                trackedStepNames: ["Model"],
+                additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(additionalTextEx.Message, "'Model'");
+        StringAssert.Contains(additionalTextEx.Message, "AdditionalText");
+
+        // ParseOptions (以及 CompilationOptions/MetadataReference 等) 属于新增禁止类型
+        var parseOptionsEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new ParseOptionsHoldingGenerator(),
+                ["class A {}"],
+                trackedStepNames: ["Model"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(parseOptionsEx.Message, "ParseOptions");
+        StringAssert.Contains(parseOptionsEx.Message, "'Model'");
+
+        // 输出步骤输入模型泄漏 Location, 且只跟踪了其他命名步骤 (GoodStep)
+        var outputInputEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new UnnamedOutputLeakGenerator(),
+                ["class A {}"],
+                trackedStepNames: ["GoodStep"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(outputInputEx.Message, "Location");
+        StringAssert.Contains(outputInputEx.Message, "LeakedLocation");
+
+        // 正常输出步骤通过对象图检查
+        TestHelper.VerifyIncrementalCaching(
+            new CleanOutputGenerator(),
+            ["class A {}"],
+            trackedStepNames: ["Model"],
+            verifySameTreeEdit: false
+        );
+
+        // 零输出/空步骤必须抛 GenerateInfoException 并带步骤名
+        var zeroEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.AssertStepsCached("Empty", ImmutableArray<IncrementalGeneratorRunStep>.Empty)
+        );
+        StringAssert.Contains(zeroEx.Message, "'Empty'");
+        StringAssert.Contains(zeroEx.Message, "zero-output");
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldReportDefaultImmutableArrayWithStepNameAndPath()
+    {
+        var ex = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new DefaultImmutableArrayGenerator(),
+                ["class A {}"],
+                trackedStepNames: ["Model"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(ex.Message, "'Model'");
+        StringAssert.Contains(ex.Message, "ImmutableArray");
+        StringAssert.Contains(ex.Message, "Items");
+
+        // 正常 ImmutableArray 模型通过
+        TestHelper.VerifyIncrementalCaching(
+            new NormalImmutableArrayGenerator(),
+            ["class A {}"],
+            trackedStepNames: ["Model"],
+            verifySameTreeEdit: false
+        );
+    }
+
+    [TestMethod]
     public void RunGenerator_ShouldSupportAdditionalTextsAndAnalyzerConfigOptions()
     {
         var additional = new InMemoryAdditionalText("config.txt", "hello-additional");
@@ -468,6 +607,379 @@ public sealed class IncrementalGeneratorTestingTests
         Assert.Throws<GenerateInfoException>(() =>
             TestHelper.GenerateInfoCheck(wrongPropInfo, sampleType.GetProperty("Value")!)
         );
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldSkipBuiltInProviderOutputsButStillCheckUserNodes()
+    {
+        // 直接输出 Roslyn 内置提供者: 合法管线默认通过
+        var optionsResult = TestHelper.VerifyIncrementalCaching(
+            new OptionsOutputGenerator(),
+            ["class A {}"],
+            optionsProvider: new InMemoryOptionsProvider(new Dictionary<string, string>()),
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, optionsResult.GeneratedTrees.Length);
+        StringAssert.Contains(optionsResult.GeneratedTrees.Single().ToString(), "// options");
+
+        var textsResult = TestHelper.VerifyIncrementalCaching(
+            new AdditionalTextsOutputGenerator(),
+            ["class A {}"],
+            additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, textsResult.GeneratedTrees.Length);
+        StringAssert.Contains(textsResult.GeneratedTrees.Single().ToString(), "a.txt");
+
+        var combineResult = TestHelper.VerifyIncrementalCaching(
+            new CombineProviderOutputGenerator(),
+            ["class A {}"],
+            additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+            optionsProvider: new InMemoryOptionsProvider(new Dictionary<string, string>()),
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, combineResult.GeneratedTrees.Length);
+        StringAssert.Contains(combineResult.GeneratedTrees.Single().ToString(), "a.txt");
+
+        var parseOptionsResult = TestHelper.VerifyIncrementalCaching(
+            new ParseOptionsOutputGenerator(),
+            ["class A {}"],
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, parseOptionsResult.GeneratedTrees.Length);
+
+        // 未命名的用户节点泄漏仍必须抛出 (不能按空名称跳过)
+        var unnamedLeak = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new UnnamedUserTransformLeakGenerator(),
+                ["class A {}"],
+                additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(unnamedLeak.Message, "AdditionalText");
+
+        // 仅由内置提供者派生的无名 Collect 节点同样跳过
+        TestHelper.VerifyIncrementalCaching(
+            new AdditionalTextsCollectOutputGenerator(),
+            ["class A {}"],
+            additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+            verifySameTreeEdit: false
+        );
+        TestHelper.VerifyIncrementalCaching(
+            new MetadataReferencesCollectOutputGenerator(),
+            ["class A {}"],
+            verifySameTreeEdit: false
+        );
+
+        // 未命名节点从内置提供者派生用户模型且泄漏时仍必须抛出
+        var compilationLeak = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new UnnamedCompilationTransformLeakGenerator(),
+                ["class A {}"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(compilationLeak.Message, "Compilation");
+
+        // checkObjectGraphForRoslynTypes=false 仍可关闭对象图检查
+        TestHelper.VerifyIncrementalCaching(
+            new UnnamedUserTransformLeakGenerator(),
+            ["class A {}"],
+            additionalTexts: [new InMemoryAdditionalText("a.txt", "x")],
+            checkObjectGraphForRoslynTypes: false,
+            verifySameTreeEdit: false
+        );
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldCheckUserStepsWithBuiltInLikeTrackingNames()
+    {
+        foreach (var trackingName in new[] { "Leak_ForAttribute", "Compilation" })
+        {
+            // 默认调用也必须检查与内置名称相似的泄漏自定义步骤
+            var defaultEx = Assert.Throws<GenerateInfoException>(() =>
+                TestHelper.VerifyIncrementalCaching(
+                    new NameFilterLeakGenerator(trackingName),
+                    ["class A {}"],
+                    verifySameTreeEdit: false
+                )
+            );
+            StringAssert.Contains(defaultEx.Message, "Location");
+            StringAssert.Contains(defaultEx.Message, trackingName);
+
+            // 显式指定的 trackedStepNames 必须检查
+            var explicitEx = Assert.Throws<GenerateInfoException>(() =>
+                TestHelper.VerifyIncrementalCaching(
+                    new NameFilterLeakGenerator(trackingName),
+                    ["class A {}"],
+                    trackedStepNames: [trackingName],
+                    verifySameTreeEdit: false
+                )
+            );
+            StringAssert.Contains(explicitEx.Message, "Location");
+        }
+
+        // 普通自定义名称的泄漏同样抛出
+        var customEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.VerifyIncrementalCaching(
+                new NameFilterLeakGenerator("CustomStep"),
+                ["class A {}"],
+                verifySameTreeEdit: false
+            )
+        );
+        StringAssert.Contains(customEx.Message, "Location");
+        StringAssert.Contains(customEx.Message, "CustomStep");
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldSupportNormalForAttributePipeline()
+    {
+        const string source = "[System.Obsolete] class A {}";
+
+        // 带用户跟踪步骤的 ForAttributeWithMetadataName 正常生成器
+        var trackedResult = TestHelper.VerifyIncrementalCaching(
+            new ForAttributeTrackingGenerator(),
+            [source],
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, trackedResult.GeneratedTrees.Length);
+        StringAssert.Contains(trackedResult.GeneratedTrees.Single().ToString(), "A");
+
+        // 输出直接注册到未跟踪的 ForAttributeWithMetadataName 管线
+        var directResult = TestHelper.VerifyIncrementalCaching(
+            new ForAttributeDirectGenerator(),
+            [source],
+            verifySameTreeEdit: false
+        );
+        Assert.AreEqual(1, directResult.GeneratedTrees.Length);
+        StringAssert.Contains(directResult.GeneratedTrees.Single().ToString(), "A");
+    }
+
+    [TestMethod]
+    public void VerifyIncrementalCaching_ShouldPassForZeroOutputGeneratorAndOnlyGuardRecordedSteps()
+    {
+        // 公开路径: 完全未记录输出步骤的零输出生成器默认通过, 不抛异常
+        var result = TestHelper.VerifyIncrementalCaching(
+            new ZeroOutputGenerator(),
+            ["class A {}"],
+            verifySameTreeEdit: false
+        );
+        var generatorResult = result.Results.Single();
+        Assert.IsTrue(result.GeneratedTrees.IsEmpty);
+        Assert.IsTrue(generatorResult.GeneratedSources.IsEmpty);
+        Assert.IsTrue(generatorResult.TrackedOutputSteps.IsEmpty);
+
+        // 内部守卫仍对已记录但零输出的步骤抛出带步骤名的异常
+        var emptyEx = Assert.Throws<GenerateInfoException>(() =>
+            TestHelper.AssertStepsCached("Empty", ImmutableArray<IncrementalGeneratorRunStep>.Empty)
+        );
+        StringAssert.Contains(emptyEx.Message, "'Empty'");
+        StringAssert.Contains(emptyEx.Message, "zero-output");
+    }
+
+    private sealed class OptionsOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(context.AnalyzerConfigOptionsProvider, static (spc, _) =>
+                spc.AddSource("Options.g.cs", "// options")
+            );
+        }
+    }
+
+    private sealed class AdditionalTextsOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(context.AdditionalTextsProvider, static (spc, text) =>
+                spc.AddSource("Texts.g.cs", "// " + text.Path)
+            );
+        }
+    }
+
+    private sealed class CombineProviderOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(
+                context.AdditionalTextsProvider.Combine(context.AnalyzerConfigOptionsProvider),
+                static (spc, pair) => spc.AddSource("Combine.g.cs", "// " + pair.Left.Path)
+            );
+        }
+    }
+
+    private sealed class ParseOptionsOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(context.ParseOptionsProvider, static (spc, _) =>
+                spc.AddSource("Parse.g.cs", "// parse")
+            );
+        }
+    }
+
+    private sealed class AdditionalTextsCollectOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(
+                context.AdditionalTextsProvider.Collect(),
+                static (spc, texts) =>
+                    spc.AddSource(
+                        "Texts.g.cs",
+                        "// " + (texts.Length > 0 ? texts[0].Path : string.Empty)
+                    )
+            );
+        }
+    }
+
+    private sealed class MetadataReferencesCollectOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            context.RegisterSourceOutput(
+                context.MetadataReferencesProvider.Collect(),
+                static (spc, _) => spc.AddSource("Refs.g.cs", "// refs")
+            );
+        }
+    }
+
+    private sealed class UnnamedCompilationTransformLeakGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var model = context.CompilationProvider.Select(
+                static (compilation, _) => new CompilationLeakModel(compilation)
+            );
+            context.RegisterSourceOutput(model, static (spc, _) => spc.AddSource("A.g.cs", "// a"));
+        }
+    }
+
+    private sealed class CompilationLeakModel : IEquatable<CompilationLeakModel>
+    {
+        public CompilationLeakModel(Compilation compilation)
+        {
+            Compilation = compilation;
+        }
+
+        public Compilation Compilation { get; }
+
+        public bool Equals(CompilationLeakModel? other) => other is not null;
+
+        public override bool Equals(object? obj) => obj is CompilationLeakModel;
+
+        public override int GetHashCode() => 0;
+    }
+
+    private sealed class UnnamedUserTransformLeakGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            // 未命名的用户节点持有 AdditionalText, 不能因名称为空被当作内置提供者跳过
+            var model = context.AdditionalTextsProvider.Select(
+                static (text, _) => new AdditionalTextModel(text)
+            );
+            context.RegisterSourceOutput(model, static (spc, m) =>
+                spc.AddSource("A.g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class NameFilterLeakGenerator : IIncrementalGenerator
+    {
+        private readonly string _trackingName;
+
+        public NameFilterLeakGenerator(string trackingName)
+        {
+            _trackingName = trackingName;
+        }
+
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var leaked = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new LocationLeakModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text,
+                            ctx.Node.GetLocation()
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName(_trackingName);
+            var clean = leaked
+                .Select(static (m, _) => m.Key)
+                .Where(static k => k == "A")
+                .WithTrackingName("Clean");
+            context.RegisterSourceOutput(clean, static (spc, k) =>
+                spc.AddSource("A.g.cs", "// " + k)
+            );
+        }
+    }
+
+    private sealed class ForAttributeTrackingGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var names = context
+                .SyntaxProvider.ForAttributeWithMetadataName(
+                    "System.ObsoleteAttribute",
+                    static (node, _) =>
+                        node is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    static (ctx, _) =>
+                        (
+                            (Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)
+                                ctx.TargetNode
+                        )
+                            .Identifier
+                            .Text
+                )
+                .WithTrackingName("AttrStep");
+            context.RegisterSourceOutput(names, static (spc, name) =>
+                spc.AddSource("Attr.g.cs", "// " + name)
+            );
+        }
+    }
+
+    private sealed class ForAttributeDirectGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var names = context.SyntaxProvider.ForAttributeWithMetadataName(
+                "System.ObsoleteAttribute",
+                static (node, _) =>
+                    node is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                static (ctx, _) =>
+                    ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.TargetNode)
+                        .Identifier
+                        .Text
+            );
+            context.RegisterSourceOutput(names, static (spc, name) =>
+                spc.AddSource("Attr.g.cs", "// " + name)
+            );
+        }
+    }
+
+    private sealed class ZeroOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var items = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (_, _) => "NoSuch"
+                )
+                .Where(static s => s == "Missing")
+                .WithTrackingName("ZeroStep");
+            context.RegisterSourceOutput(items, static (spc, s) =>
+                spc.AddSource("Zero.g.cs", "// " + s)
+            );
+        }
     }
 
     private sealed class BadSymbolLeakingGenerator : IIncrementalGenerator
@@ -629,6 +1141,304 @@ public sealed class IncrementalGeneratorTestingTests
                     $"namespace Generated; internal static class Info {{ public const string Value = \"{text}|{pair.Right}\"; }}"
                 );
             });
+        }
+    }
+
+    private sealed class LocationLeakModel : IEquatable<LocationLeakModel>
+    {
+        public LocationLeakModel(string key, Location location)
+        {
+            Key = key;
+            LeakedLocation = location;
+        }
+
+        public string Key { get; }
+
+        public Location LeakedLocation { get; }
+
+        public bool Equals(LocationLeakModel? other) => other is not null && Key == other.Key;
+
+        public override bool Equals(object? obj) => obj is LocationLeakModel other && Equals(other);
+
+        public override int GetHashCode() => HashCodeHelper.Combine(Key);
+    }
+
+    private sealed class LocationLeakingGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var models = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new LocationLeakModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text,
+                            ctx.Node.GetLocation()
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName("LeakingStep");
+            context.RegisterSourceOutput(models, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class GoodAndLeakingStepsGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var good = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                            .Identifier
+                            .Text
+                )
+                .Where(static name => name == "A")
+                .WithTrackingName("GoodStep");
+            context.RegisterSourceOutput(good, static (spc, name) =>
+                spc.AddSource("Good.g.cs", "// " + name)
+            );
+
+            var leaking = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new LocationLeakModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text,
+                            ctx.Node.GetLocation()
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName("LeakingStep");
+            context.RegisterSourceOutput(leaking, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class UnnamedOutputLeakGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            // GoodStep 被显式跟踪, 泄漏模型所在步骤未跟踪, 只能通过输出步骤输入模型检查发现
+            var good = context
+                .CompilationProvider.Select(static (_, _) => 1)
+                .WithTrackingName("GoodStep");
+            context.RegisterSourceOutput(good, static (spc, _) =>
+                spc.AddSource("Good.g.cs", "// good")
+            );
+
+            var leaking = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new LocationLeakModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text,
+                            ctx.Node.GetLocation()
+                        )
+                )
+                .Where(static m => m.Key == "A");
+            context.RegisterSourceOutput(leaking, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class CleanModel : IEquatable<CleanModel>
+    {
+        public CleanModel(string key)
+        {
+            Key = key;
+        }
+
+        public string Key { get; }
+
+        public bool Equals(CleanModel? other) => other is not null && Key == other.Key;
+
+        public override bool Equals(object? obj) => obj is CleanModel other && Equals(other);
+
+        public override int GetHashCode() => HashCodeHelper.Combine(Key);
+    }
+
+    private sealed class CleanOutputGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var models = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new CleanModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName("Model");
+            context.RegisterSourceOutput(models, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class AdditionalTextModel : IEquatable<AdditionalTextModel>
+    {
+        public AdditionalTextModel(AdditionalText text)
+        {
+            Key = text.Path;
+            Text = text;
+        }
+
+        public string Key { get; }
+
+        public AdditionalText Text { get; }
+
+        public bool Equals(AdditionalTextModel? other) => other is not null && Key == other.Key;
+
+        public override bool Equals(object? obj) =>
+            obj is AdditionalTextModel other && Equals(other);
+
+        public override int GetHashCode() => HashCodeHelper.Combine(Key);
+    }
+
+    private sealed class AdditionalTextHoldingGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var model = context
+                .AdditionalTextsProvider.Select(static (text, _) => new AdditionalTextModel(text))
+                .WithTrackingName("Model");
+            context.RegisterSourceOutput(model, static (spc, m) =>
+                spc.AddSource("A.g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class ParseOptionsModel : IEquatable<ParseOptionsModel>
+    {
+        public ParseOptionsModel(ParseOptions options)
+        {
+            Options = options;
+        }
+
+        public ParseOptions Options { get; }
+
+        public bool Equals(ParseOptionsModel? other) => other is not null;
+
+        public override bool Equals(object? obj) => obj is ParseOptionsModel;
+
+        public override int GetHashCode() => 0;
+    }
+
+    private sealed class ParseOptionsHoldingGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var model = context
+                .ParseOptionsProvider.Select(static (options, _) => new ParseOptionsModel(options))
+                .WithTrackingName("Model");
+            context.RegisterSourceOutput(model, static (spc, _) => spc.AddSource("A.g.cs", "// x"));
+        }
+    }
+
+    private readonly struct DefaultImmutableArrayModel : IEquatable<DefaultImmutableArrayModel>
+    {
+        public DefaultImmutableArrayModel(string key)
+        {
+            Key = key;
+            Items = default;
+        }
+
+        public string Key { get; }
+
+        public readonly ImmutableArray<int> Items;
+
+        public bool Equals(DefaultImmutableArrayModel other) => Key == other.Key;
+
+        public override bool Equals(object? obj) =>
+            obj is DefaultImmutableArrayModel other && Equals(other);
+
+        public override int GetHashCode() => HashCodeHelper.Combine(Key);
+    }
+
+    private readonly struct NormalImmutableArrayModel : IEquatable<NormalImmutableArrayModel>
+    {
+        public NormalImmutableArrayModel(string key)
+        {
+            Key = key;
+            Items = ImmutableArray.Create(1, 2);
+        }
+
+        public string Key { get; }
+
+        public readonly ImmutableArray<int> Items;
+
+        public bool Equals(NormalImmutableArrayModel other) => Key == other.Key;
+
+        public override bool Equals(object? obj) =>
+            obj is NormalImmutableArrayModel other && Equals(other);
+
+        public override int GetHashCode() => HashCodeHelper.Combine(Key);
+    }
+
+    private sealed class DefaultImmutableArrayGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var models = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new DefaultImmutableArrayModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName("Model");
+            context.RegisterSourceOutput(models, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
+        }
+    }
+
+    private sealed class NormalImmutableArrayGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context)
+        {
+            var models = context
+                .SyntaxProvider.CreateSyntaxProvider(
+                    predicate: static (n, _) =>
+                        n is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
+                    transform: static (ctx, _) =>
+                        new NormalImmutableArrayModel(
+                            ((Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax)ctx.Node)
+                                .Identifier
+                                .Text
+                        )
+                )
+                .Where(static m => m.Key == "A")
+                .WithTrackingName("Model");
+            context.RegisterSourceOutput(models, static (spc, m) =>
+                spc.AddSource(m.Key + ".g.cs", "// " + m.Key)
+            );
         }
     }
 

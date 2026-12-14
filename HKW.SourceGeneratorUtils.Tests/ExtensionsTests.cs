@@ -618,13 +618,18 @@ public sealed class ExtensionsTests
         Assert.IsTrue(target.HasInterface("Demo.Strict.IFoo<int>"));
         Assert.IsTrue(target.HasInterface("Demo.Strict.IFoo<T>"));
 
-        // 关键字方法名自动 @ 转义与 ref readonly 参数支持
+        // 关键字方法名自动 @ 转义与 ref readonly 参数支持 (默认不加 in 以兼容字面量与右值, 仅在 includeInModifier 时补齐)
         var kwMethod = target.FindMember<IMethodSymbol>("event")!;
-        Assert.AreEqual("svc.@event(in val);", kwMethod.BuildInvocationStatement("svc", "val"));
+        Assert.AreEqual("svc.@event(val);", kwMethod.BuildInvocationStatement("svc", "val"));
+        Assert.AreEqual(
+            "svc.@event(in val);",
+            kwMethod.BuildInvocationStatement("svc", new[] { "val" }, includeInModifier: true)
+        );
         Assert.AreEqual(
             "svc.@event(ref val);",
             kwMethod.BuildInvocationStatement("svc", "ref val")
         );
+        Assert.AreEqual("svc.@event(in val);", kwMethod.BuildInvocationStatement("svc", "in val"));
 
         // FindMembers 与接口多继承查找
         Assert.AreEqual(2, target.FindMembers<IMethodSymbol>("Overloaded").Count());
@@ -643,6 +648,737 @@ public sealed class ExtensionsTests
         var blockContent = blockProp.GetGetMethodContent()!;
         StringAssert.StartsWith(blockContent, "var x = 1;");
         StringAssert.Contains(blockContent, "    return x;");
+    }
+
+    [TestMethod]
+    public void IMethodSymbolExtensions_BuildInvocationStatement_ShouldSupportUnreducedAndReducedExtensionMethods()
+    {
+        const string extensionSource = """
+            namespace Demo.ExtInv;
+
+            public static class Extensions
+            {
+                public static int Double(this int value) => value * 2;
+                public static int WithArgs(this string text, int a, int b = 1) => text.Length + a + b;
+                public static int WithParams(this string text, int required, params int[] rest) => text.Length + required + rest.Length;
+                public static T Echo<T>(this string text, T value) => value;
+                public static TResult Map<T, TResult>(this T value, TResult result) => result;
+            }
+
+            public class Helpers
+            {
+                public static int Add(int a, int b) => a + b;
+            }
+
+            public class Caller
+            {
+                public int Run(int value, string text)
+                {
+                    var a = value.Double();
+                    var b = text.WithArgs(1);
+                    var c = text.WithParams(1, 2, 3);
+                    var d = text.Echo<int>(5);
+                    var e = value.Map<int, string>("hi");
+                    return a + b + c + d;
+                }
+            }
+            """;
+
+        var compilation = TestHelper.CreateCompilation("ExtInvocation", extensionSource);
+        var extensions = compilation.GetTypeByMetadataName("Demo.ExtInv.Extensions")!;
+        var helpers = compilation.GetTypeByMetadataName("Demo.ExtInv.Helpers")!;
+
+        // 未归约扩展方法: 第一个 this 参数由 source 表达, 不计入必填数/上限/格式化索引
+        var unreducedDouble = extensions.FindMember<IMethodSymbol>("Double")!;
+        Assert.AreEqual(MethodKind.Ordinary, unreducedDouble.MethodKind);
+        Assert.IsTrue(unreducedDouble.IsExtensionMethod);
+        Assert.AreEqual(1, unreducedDouble.Parameters.Length);
+        Assert.AreEqual("value.Double();", unreducedDouble.BuildInvocationStatement("value"));
+        var extraDouble = Assert.Throws<ArgumentException>(() =>
+            unreducedDouble.BuildInvocationStatement("value", "1")
+        );
+        StringAssert.Contains(
+            extraDouble.Message,
+            "Method 'Double' accepts at most 0 parameters, but received 1."
+        );
+
+        var unreducedWithArgs = extensions.FindMember<IMethodSymbol>("WithArgs")!;
+        Assert.AreEqual(3, unreducedWithArgs.Parameters.Length);
+        Assert.AreEqual(
+            "text.WithArgs(5);",
+            unreducedWithArgs.BuildInvocationStatement("text", "5")
+        );
+        Assert.AreEqual(
+            "text.WithArgs(5, 6);",
+            unreducedWithArgs.BuildInvocationStatement("text", "5", "6")
+        );
+        var missingArgs = Assert.Throws<ArgumentException>(() =>
+            unreducedWithArgs.BuildInvocationStatement("text")
+        );
+        StringAssert.Contains(
+            missingArgs.Message,
+            "Method 'WithArgs' requires at least 1 parameters, but received 0."
+        );
+        Assert.AreEqual("parameters", missingArgs.ParamName);
+        var extraArgs = Assert.Throws<ArgumentException>(() =>
+            unreducedWithArgs.BuildInvocationStatement("text", "5", "6", "7")
+        );
+        StringAssert.Contains(
+            extraArgs.Message,
+            "Method 'WithArgs' accepts at most 2 parameters, but received 3."
+        );
+
+        var unreducedWithParams = extensions.FindMember<IMethodSymbol>("WithParams")!;
+        Assert.AreEqual(3, unreducedWithParams.Parameters.Length);
+        Assert.AreEqual(
+            "text.WithParams(1);",
+            unreducedWithParams.BuildInvocationStatement("text", "1")
+        );
+        Assert.AreEqual(
+            "text.WithParams(1, 2, 3);",
+            unreducedWithParams.BuildInvocationStatement("text", "1", "2", "3")
+        );
+        var missingParams = Assert.Throws<ArgumentException>(() =>
+            unreducedWithParams.BuildInvocationStatement("text")
+        );
+        StringAssert.Contains(
+            missingParams.Message,
+            "requires at least 1 parameters, but received 0."
+        );
+
+        var unreducedEcho = extensions.FindMember<IMethodSymbol>("Echo")!;
+        Assert.AreEqual(2, unreducedEcho.Parameters.Length);
+        Assert.AreEqual(1, unreducedEcho.Arity);
+        Assert.AreEqual(
+            "text.Echo<int>(5);",
+            unreducedEcho.BuildInvocationStatement(
+                "text",
+                new[] { "5" },
+                typeArguments: new[] { "int" }
+            )
+        );
+        Assert.Throws<ArgumentException>(() =>
+            unreducedEcho.BuildInvocationStatement(
+                "text",
+                new[] { "5" },
+                typeArguments: new[] { "int", "string" }
+            )
+        );
+
+        var unreducedMap = extensions.FindMember<IMethodSymbol>("Map")!;
+        Assert.AreEqual(2, unreducedMap.Arity);
+        Assert.AreEqual(
+            "value.Map<int, string>(\"hi\");",
+            unreducedMap.BuildInvocationStatement(
+                "value",
+                new[] { "\"hi\"" },
+                typeArguments: new[] { "int", "string" }
+            )
+        );
+
+        // 非扩展方法的静态方法行为不变 (this 跳过逻辑不生效)
+        var add = helpers.FindMember<IMethodSymbol>("Add")!;
+        Assert.IsFalse(add.IsExtensionMethod);
+        Assert.AreEqual("Helpers.Add(1, 2);", add.BuildInvocationStatement("Helpers", "1", "2"));
+        Assert.Throws<ArgumentException>(() => add.BuildInvocationStatement("Helpers", "1"));
+
+        // 归约扩展方法 (语义模型调用点得到) 输出与未归约符号一致
+        var tree = compilation.SyntaxTrees.Single();
+        var model = compilation.GetSemanticModel(tree);
+        IMethodSymbol Reduced(string name)
+        {
+            var invocation = tree.GetRoot()
+                .DescendantNodes()
+                .OfType<InvocationExpressionSyntax>()
+                .First(i =>
+                    i.Expression is MemberAccessExpressionSyntax member
+                    && member.Name.Identifier.Text == name
+                );
+            var symbol = (IMethodSymbol)model.GetSymbolInfo(invocation).Symbol!;
+            Assert.AreEqual(MethodKind.ReducedExtension, symbol.MethodKind);
+            return symbol;
+        }
+
+        var reducedDouble = Reduced("Double");
+        Assert.AreEqual(0, reducedDouble.Parameters.Length);
+        Assert.AreEqual("value.Double();", reducedDouble.BuildInvocationStatement("value"));
+
+        var reducedWithArgs = Reduced("WithArgs");
+        Assert.AreEqual(2, reducedWithArgs.Parameters.Length);
+        Assert.AreEqual("text.WithArgs(5);", reducedWithArgs.BuildInvocationStatement("text", "5"));
+        Assert.AreEqual(
+            "text.WithArgs(5, 6);",
+            reducedWithArgs.BuildInvocationStatement("text", "5", "6")
+        );
+        Assert.Throws<ArgumentException>(() => reducedWithArgs.BuildInvocationStatement("text"));
+
+        var reducedWithParams = Reduced("WithParams");
+        Assert.AreEqual(
+            "text.WithParams(1, 2, 3);",
+            reducedWithParams.BuildInvocationStatement("text", "1", "2", "3")
+        );
+
+        var reducedEcho = Reduced("Echo");
+        Assert.AreEqual(
+            "text.Echo<int>(5);",
+            reducedEcho.BuildInvocationStatement(
+                "text",
+                new[] { "5" },
+                typeArguments: new[] { "int" }
+            )
+        );
+
+        var reducedMap = Reduced("Map");
+        Assert.AreEqual(
+            "value.Map<int, string>(\"hi\");",
+            reducedMap.BuildInvocationStatement(
+                "value",
+                new[] { "\"hi\"" },
+                typeArguments: new[] { "int", "string" }
+            )
+        );
+
+        // 生成的调用文本必须可编译
+        var statements = new[]
+        {
+            unreducedDouble.BuildInvocationStatement("value"),
+            unreducedWithArgs.BuildInvocationStatement("text", "5", "6"),
+            unreducedWithParams.BuildInvocationStatement("text", "1", "2", "3"),
+            unreducedEcho.BuildInvocationStatement(
+                "text",
+                new[] { "5" },
+                typeArguments: new[] { "int" }
+            ),
+            unreducedMap.BuildInvocationStatement(
+                "value",
+                new[] { "\"hi\"" },
+                typeArguments: new[] { "int", "string" }
+            ),
+            reducedDouble.BuildInvocationStatement("value"),
+            reducedWithArgs.BuildInvocationStatement("text", "5", "6"),
+            reducedWithParams.BuildInvocationStatement("text", "1", "2", "3"),
+            reducedEcho.BuildInvocationStatement(
+                "text",
+                new[] { "5" },
+                typeArguments: new[] { "int" }
+            ),
+            reducedMap.BuildInvocationStatement(
+                "value",
+                new[] { "\"hi\"" },
+                typeArguments: new[] { "int", "string" }
+            ),
+        };
+        var generatedCaller =
+            "namespace Demo.ExtInv;\n"
+            + "public class GeneratedCaller\n{\n    public void Run(int value, string text)\n    {\n        "
+            + string.Join("\n        ", statements)
+            + "\n    }\n}\n";
+        var callerCompilation = TestHelper.CreateCompilation(
+            "ExtInvocationCompile",
+            new[] { extensionSource, generatedCaller }
+        );
+        var errors = callerCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void ParameterGenerateTypeThis_ShouldGenerateCompilableExtensionMethod()
+    {
+        var thisParameter = new ParameterGenerateInfo("int", "value")
+        {
+            GenerateType = ParameterGenerateType.This,
+        };
+        Assert.AreEqual("this int value", thisParameter.ToString());
+
+        var doubleMethod = new MethodGenerateInfo("int", "Double")
+        {
+            Accessibility = Accessibility.Public,
+            IsStatic = true,
+            Params = [thisParameter],
+            ExpressionBody = "value * 2",
+        };
+        var extensionSource = $$"""
+            namespace Demo.GeneratedExt;
+
+            public static class GeneratedExtensions
+            {
+                {{doubleMethod}}
+            }
+            """;
+        StringAssert.Contains(extensionSource, "public static int Double(this int value)");
+
+        const string useSource = """
+            namespace Demo.GeneratedExt;
+
+            public class Use
+            {
+                public int Run(int value) => value.Double();
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation(
+            "GeneratedExtMethod",
+            new[] { extensionSource, useSource }
+        );
+        var errors = compilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+
+        var extensionType = compilation.GetTypeByMetadataName(
+            "Demo.GeneratedExt.GeneratedExtensions"
+        )!;
+        var method = extensionType.FindMember<IMethodSymbol>("Double")!;
+        Assert.AreEqual(MethodKind.Ordinary, method.MethodKind);
+        Assert.IsTrue(method.IsExtensionMethod);
+        Assert.AreEqual("value.Double();", method.BuildInvocationStatement("value"));
+
+        var useTree = compilation.SyntaxTrees.Last();
+        var model = compilation.GetSemanticModel(useTree);
+        var invocation = useTree
+            .GetRoot()
+            .DescendantNodes()
+            .OfType<InvocationExpressionSyntax>()
+            .Single();
+        var reduced = (IMethodSymbol)model.GetSymbolInfo(invocation).Symbol!;
+        Assert.AreEqual(MethodKind.ReducedExtension, reduced.MethodKind);
+        Assert.AreEqual("value.Double();", reduced.BuildInvocationStatement("value"));
+    }
+
+    [TestMethod]
+    public void IMethodSymbolExtensions_BuildInvocationStatement_RefReadonly_ShouldMatchInSemantics()
+    {
+        const string source = """
+            namespace Demo.RefReadonly;
+
+            public class Service
+            {
+                public void Accept(ref readonly int value) { }
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation("RefReadonlyTest", source);
+        var accept = compilation
+            .GetTypeByMetadataName("Demo.RefReadonly.Service")!
+            .FindMember<IMethodSymbol>("Accept")!;
+
+        // 默认不加 in: 字面量与右值可直接作为实参
+        Assert.AreEqual("svc.Accept(1);", accept.BuildInvocationStatement("svc", "1"));
+        Assert.AreEqual("svc.Accept(2 + 3);", accept.BuildInvocationStatement("svc", "2 + 3"));
+        Assert.AreEqual("svc.Accept(x);", accept.BuildInvocationStatement("svc", "x"));
+        // includeInModifier=true 时才补 in, 并保留已有 ref/in 前缀
+        Assert.AreEqual(
+            "svc.Accept(in x);",
+            accept.BuildInvocationStatement("svc", new[] { "x" }, includeInModifier: true)
+        );
+        Assert.AreEqual("svc.Accept(ref x);", accept.BuildInvocationStatement("svc", "ref x"));
+        Assert.AreEqual("svc.Accept(in x);", accept.BuildInvocationStatement("svc", "in x"));
+        Assert.AreEqual(
+            "svc.Accept(ref x);",
+            accept.BuildInvocationStatement("svc", new[] { "ref x" }, includeInModifier: true)
+        );
+
+        var callerSource =
+            "namespace Demo.RefReadonly;\npublic class Caller\n{\n    public void Run(Service svc, int x)\n    {\n        "
+            + string.Join(
+                "\n        ",
+                new[]
+                {
+                    accept.BuildInvocationStatement("svc", "1"),
+                    accept.BuildInvocationStatement("svc", "2 + 3"),
+                    accept.BuildInvocationStatement("svc", "x"),
+                    accept.BuildInvocationStatement("svc", new[] { "x" }, includeInModifier: true),
+                    accept.BuildInvocationStatement("svc", "ref x"),
+                    accept.BuildInvocationStatement("svc", "in x"),
+                }
+            )
+            + "\n    }\n}\n";
+        var callerCompilation = TestHelper.CreateCompilation(
+            "RefReadonlyCaller",
+            new[] { source, callerSource }
+        );
+        var errors = callerCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void IMethodSymbolExtensions_BuildInvocationStatement_StaticCallOfExtensionMethod_ShouldThrowAsBreakingChange()
+    {
+        // 接收者风格为默认行为: 未归约扩展方法不再支持静态调用形式 (相对 0.2.x 的破坏性变更).
+        // 第一个 this 接收者参数固定由 source 表达, 静态形式传入的接收者实参会参与数量校验并导致异常或参数错位.
+        const string source = """
+            namespace Demo.StaticBreak;
+
+            public static class Ext
+            {
+                public static int Double(this int value) => value * 2;
+                public static string WithArgs(this string text, int a, int b = 1) => text + a + b;
+                public static int WithParams(this string text, int required, params int[] rest) => text.Length + required + rest.Length;
+                public static int RefExt(this ref int value, int y) => value + y;
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation("ExtStaticInvocation", source);
+        var ext = compilation.GetTypeByMetadataName("Demo.StaticBreak.Ext")!;
+        IMethodSymbol Method(string name) => ext.FindMember<IMethodSymbol>(name)!;
+
+        // 静态调用形式 Ext.Double(value): 跳过 this 后方法接受 0 个实参, 实参 1 个抛 ArgumentException
+        var doubleMethod = Method("Double");
+        var doubleError = Assert.Throws<ArgumentException>(() =>
+            doubleMethod.BuildInvocationStatement("Demo.StaticBreak.Ext", "value")
+        );
+        StringAssert.Contains(
+            doubleError.Message,
+            "Method 'Double' accepts at most 0 parameters, but received 1."
+        );
+        Assert.AreEqual("parameters", doubleError.ParamName);
+        // source 为 null 时同样按接收者风格计数并抛出
+        var noSourceError = Assert.Throws<ArgumentException>(() =>
+            doubleMethod.BuildInvocationStatement(null, "value")
+        );
+        StringAssert.Contains(
+            noSourceError.Message,
+            "Method 'Double' accepts at most 0 parameters, but received 1."
+        );
+
+        // 可选参数: 静态调用 3 个实参超过跳过 this 后的上限 2
+        var withArgs = Method("WithArgs");
+        var withArgsError = Assert.Throws<ArgumentException>(() =>
+            withArgs.BuildInvocationStatement("Demo.StaticBreak.Ext", "text", "5", "6")
+        );
+        StringAssert.Contains(
+            withArgsError.Message,
+            "Method 'WithArgs' accepts at most 2 parameters, but received 3."
+        );
+        // 静态调用恰好 2 个实参时数量校验偶然通过, 但实参整体错位: text 被格式化到 int 形参位置
+        Assert.AreEqual(
+            "Demo.StaticBreak.Ext.WithArgs(text, 5);",
+            withArgs.BuildInvocationStatement("Demo.StaticBreak.Ext", "text", "5")
+        );
+
+        // params 方法: 跳过 this 后 required 仍为必填; 静态调用 (text, 1, 2, 3) 不抛但整体错位
+        var withParams = Method("WithParams");
+        Assert.AreEqual(
+            "Demo.StaticBreak.Ext.WithParams(text, 1, 2, 3);",
+            withParams.BuildInvocationStatement("Demo.StaticBreak.Ext", "text", "1", "2", "3")
+        );
+
+        // ref this: 静态调用 (ref x, 1) 超过跳过 this 后的上限 1
+        var refExt = Method("RefExt");
+        var refExtError = Assert.Throws<ArgumentException>(() =>
+            refExt.BuildInvocationStatement("Demo.StaticBreak.Ext", "ref x", "1")
+        );
+        StringAssert.Contains(
+            refExtError.Message,
+            "Method 'RefExt' accepts at most 1 parameters, but received 2."
+        );
+
+        // 接收者风格受支持: ref this 接收者由 source 表达, 其余实参正常格式化且调用可编译
+        Assert.AreEqual("value.RefExt(1);", refExt.BuildInvocationStatement("value", "1"));
+        Assert.AreEqual("value.Double();", doubleMethod.BuildInvocationStatement("value"));
+        var callerCompilation = TestHelper.CreateCompilation(
+            "ExtStaticReceiverCompile",
+            new[]
+            {
+                source,
+                "namespace Demo.StaticBreak;\npublic class Caller\n{\n    public int Run(int value)\n    {\n        return value.RefExt(1) + value.Double();\n    }\n}\n",
+            }
+        );
+        var errors = callerCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void IMethodSymbolExtensions_BuildInvocationStatement_InParameter_ShouldPreserveRefPrefix()
+    {
+        const string source = """
+            namespace Demo.InParam;
+
+            public class Service
+            {
+                public void AcceptIn(in int value) { }
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation("InParamTest", source);
+        var accept = compilation
+            .GetTypeByMetadataName("Demo.InParam.Service")!
+            .FindMember<IMethodSymbol>("AcceptIn")!;
+
+        // includeInModifier=true 时保留实参已有的 ref/in 前缀, 不再生成非法的 in ref x
+        Assert.AreEqual(
+            "svc.AcceptIn(ref x);",
+            accept.BuildInvocationStatement("svc", new[] { "ref x" }, includeInModifier: true)
+        );
+        Assert.AreEqual(
+            "svc.AcceptIn(in x);",
+            accept.BuildInvocationStatement("svc", new[] { "in x" }, includeInModifier: true)
+        );
+        Assert.AreEqual(
+            "svc.AcceptIn(in x);",
+            accept.BuildInvocationStatement("svc", new[] { "x" }, includeInModifier: true)
+        );
+        Assert.AreEqual("svc.AcceptIn(ref x);", accept.BuildInvocationStatement("svc", "ref x"));
+        Assert.AreEqual("svc.AcceptIn(in x);", accept.BuildInvocationStatement("svc", "in x"));
+        Assert.AreEqual("svc.AcceptIn(x);", accept.BuildInvocationStatement("svc", "x"));
+
+        // 生成的调用文本可编译 (in 参数接受 ref/in/变量实参)
+        var callerSource =
+            "namespace Demo.InParam;\npublic class Caller\n{\n    public void Run(Service svc, int x)\n    {\n        "
+            + string.Join(
+                "\n        ",
+                new[]
+                {
+                    accept.BuildInvocationStatement(
+                        "svc",
+                        new[] { "ref x" },
+                        includeInModifier: true
+                    ),
+                    accept.BuildInvocationStatement(
+                        "svc",
+                        new[] { "in x" },
+                        includeInModifier: true
+                    ),
+                    accept.BuildInvocationStatement("svc", new[] { "x" }, includeInModifier: true),
+                    accept.BuildInvocationStatement("svc", "x"),
+                }
+            )
+            + "\n    }\n}\n";
+        var callerCompilation = TestHelper.CreateCompilation(
+            "InParamCaller",
+            new[] { source, callerSource }
+        );
+        var errors = callerCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void IPropertySymbolExtensions_BlockGetter_ShouldNotInsertExtraBlankLines()
+    {
+        const string source = """
+            class Host
+            {
+                int NoBlankLines
+                {
+                    get
+                    {
+                        int a = 1;
+                        int b = 2;
+                        return a + b;
+                    }
+                }
+
+                int WithBlankLine
+                {
+                    get
+                    {
+                        int a = 1;
+
+                        int b = 2;
+                        return a + b;
+                    }
+                }
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation("GetterLines", source);
+        var host = compilation.GetTypeByMetadataName("Host")!;
+        var newLine = Environment.NewLine;
+
+        var noBlank = host.FindMember<IPropertySymbol>("NoBlankLines")!.GetGetMethodContent();
+        Assert.AreEqual(string.Join(newLine, "int a = 1;", "int b = 2;", "return a + b;"), noBlank);
+
+        var withBlank = host.FindMember<IPropertySymbol>("WithBlankLine")!.GetGetMethodContent();
+        Assert.AreEqual(
+            string.Join(newLine, "int a = 1;", "", "int b = 2;", "return a + b;"),
+            withBlank
+        );
+
+        // 提取出的正文重新包裹为块体 getter 后必须可编译并保持行为
+        var copySource =
+            "class Copy\n{\n    int NoBlankLines { get { "
+            + noBlank
+            + " } }\n    int WithBlankLine { get { "
+            + withBlank
+            + " } }\n}\n";
+        var copyCompilation = TestHelper.CreateCompilation("GetterLinesCopy", copySource);
+        var errors = copyCompilation
+            .GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
+            .ToArray();
+        Assert.AreEqual(0, errors.Length, string.Join("; ", errors.Select(e => e.GetMessage())));
+    }
+
+    [TestMethod]
+    public void SafeHintName_AndUnderlineName_ShouldEncodeNullableReferenceAnnotations()
+    {
+        // 固定值说明: NEW-CORE-02 后类型身份仅对显式可空注解 (NullableAnnotation.Annotated) 编码,
+        // None 与 NotAnnotated 归一化为不编码; GetUnderlineFullName 对显式可空引用注解追加 _Nullable;
+        // 因此非空引用类型摘要回到基线固定值 (string 2c3a55ae, string[] 9893f840, IEnumerable<string> 0bb321a2),
+        // 可空类型保留独立摘要, 既有类型定义固定值 (如 Demo_Outer_Inner_1b5879e3.g.cs、Demo_Box_Of_System_Int32_c8c07923.g.cs) 保持不变.
+        const string source = """
+            #nullable enable
+            using System.Collections.Generic;
+
+            namespace Demo.Nullable;
+
+            public class Holder
+            {
+                public IEnumerable<string> NotNull { get; set; } = null!;
+                public IEnumerable<string?> Nullable { get; set; } = null!;
+                public string?[] NullableArray { get; set; } = null!;
+                public string[] NotNullArray { get; set; } = null!;
+                public List<string?[]> NestedNullableElement { get; set; } = null!;
+                public List<string?[]>? NestedNullableBoth { get; set; }
+                public List<string[]> NestedNotNull { get; set; } = null!;
+                public string Plain { get; set; } = "";
+                public string? Annotated { get; set; }
+            }
+            """;
+        var compilation = TestHelper.CreateCompilation("NullableHints", source);
+        var holder = compilation.GetTypeByMetadataName("Demo.Nullable.Holder")!;
+        ITypeSymbol TypeOf(string name) => holder.FindMember<IPropertySymbol>(name)!.Type;
+
+        var notNull = TypeOf("NotNull");
+        var nullable = TypeOf("Nullable");
+        Assert.AreEqual(
+            "System_Collections_Generic_IEnumerable_Of_System_String_0bb321a2.g.cs",
+            notNull.GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_IEnumerable_Of_System_String_Nullable_a40f8b5b.g.cs",
+            nullable.GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_IEnumerable_Of_System_String",
+            notNull.GetUnderlineFullName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_IEnumerable_Of_System_String_Nullable",
+            nullable.GetUnderlineFullName()
+        );
+        Assert.AreNotEqual(notNull.GetSafeHintName(), nullable.GetSafeHintName());
+        // 同一符号重复调用摘要稳定
+        Assert.AreEqual(nullable.GetSafeHintName(), nullable.GetSafeHintName());
+
+        Assert.AreEqual(
+            "System_String_Array_9893f840.g.cs",
+            TypeOf("NotNullArray").GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_String_Nullable_Array_4e315a4b.g.cs",
+            TypeOf("NullableArray").GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_List_Of_System_String_Array_6b7376e8.g.cs",
+            TypeOf("NestedNotNull").GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_List_Of_System_String_Nullable_Array_2b37c17e.g.cs",
+            TypeOf("NestedNullableElement").GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_List_Of_System_String_Nullable_Array_Nullable_5256b635.g.cs",
+            TypeOf("NestedNullableBoth").GetSafeHintName()
+        );
+        Assert.AreEqual("System_String_2c3a55ae.g.cs", TypeOf("Plain").GetSafeHintName());
+        Assert.AreEqual(
+            "System_String_Nullable_5d9371d3.g.cs",
+            TypeOf("Annotated").GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_Collections_Generic_List_Of_System_String_Nullable_Array_Nullable",
+            TypeOf("NestedNullableBoth").GetUnderlineFullName()
+        );
+        Assert.AreNotEqual(
+            TypeOf("NestedNullableElement").GetSafeHintName(),
+            TypeOf("NestedNullableBoth").GetSafeHintName()
+        );
+
+        // 同一编译内跨来源一致: 源属性, GetSpecialType+Construct, GetTypeByMetadataName+Construct,
+        // 源 string+元数据泛型定义 Construct 应得到相同摘要 (修复前分别为 b5291aef / 0bb321a2 / 988aa563)
+        var ienumDef = compilation.GetTypeByMetadataName(
+            "System.Collections.Generic.IEnumerable`1"
+        )!;
+        var specialConstruct = ienumDef.Construct(
+            compilation.GetSpecialType(SpecialType.System_String)
+        );
+        var metadataConstruct = ienumDef.Construct(
+            compilation.GetTypeByMetadataName("System.String")!
+        );
+        var sourceStringConstruct = ienumDef.Construct(TypeOf("Plain"));
+        Assert.AreEqual(notNull.GetSafeHintName(), specialConstruct.GetSafeHintName());
+        Assert.AreEqual(notNull.GetSafeHintName(), metadataConstruct.GetSafeHintName());
+        Assert.AreEqual(notNull.GetSafeHintName(), sourceStringConstruct.GetSafeHintName());
+        Assert.AreEqual(
+            "System_Collections_Generic_IEnumerable_Of_System_String_0bb321a2.g.cs",
+            specialConstruct.GetSafeHintName()
+        );
+        // 非空 string 的跨来源摘要同样回到基线固定值
+        Assert.AreEqual(
+            "System_String_2c3a55ae.g.cs",
+            compilation.GetSpecialType(SpecialType.System_String).GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_String_2c3a55ae.g.cs",
+            compilation.GetTypeByMetadataName("System.String")!.GetSafeHintName()
+        );
+        // 可空泛型实参构造与源属性可空类型一致
+        Assert.AreEqual(
+            nullable.GetSafeHintName(),
+            ienumDef.Construct(TypeOf("Annotated")).GetSafeHintName()
+        );
+
+        // nullable disable 上下文的非空类型与 enable 上下文摘要一致
+        const string disabledSource = """
+            using System.Collections.Generic;
+
+            public class DisabledHolder
+            {
+                public IEnumerable<string> NotNull { get; set; }
+                public string Plain { get; set; }
+            }
+            """;
+        var disabledCompilation = TestHelper.CreateCompilation(
+            "NullableDisabledHints",
+            disabledSource
+        );
+        var disabledHolder = disabledCompilation.GetTypeByMetadataName("DisabledHolder")!;
+        Assert.AreEqual(
+            notNull.GetSafeHintName(),
+            disabledHolder.FindMember<IPropertySymbol>("NotNull")!.Type.GetSafeHintName()
+        );
+        Assert.AreEqual(
+            "System_String_2c3a55ae.g.cs",
+            disabledHolder.FindMember<IPropertySymbol>("Plain")!.Type.GetSafeHintName()
+        );
+
+        var hintNames = new[]
+        {
+            notNull,
+            nullable,
+            TypeOf("NotNullArray"),
+            TypeOf("NullableArray"),
+            TypeOf("NestedNotNull"),
+            TypeOf("NestedNullableElement"),
+            TypeOf("NestedNullableBoth"),
+            TypeOf("Plain"),
+            TypeOf("Annotated"),
+        }
+            .Select(t => t.GetSafeHintName())
+            .ToArray();
+        Assert.AreEqual(
+            hintNames.Length,
+            hintNames.Distinct(StringComparer.OrdinalIgnoreCase).Count()
+        );
     }
 
     private sealed class NestedOuter<T1>
