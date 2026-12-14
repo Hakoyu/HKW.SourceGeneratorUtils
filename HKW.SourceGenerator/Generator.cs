@@ -1,8 +1,6 @@
-﻿// Source from https://github.com/SparkyTD/ReactiveCommand.SourceGenerator
-
+﻿using System;
 using System.CodeDom.Compiler;
-using System.Diagnostics;
-using System.Reflection;
+using System.IO;
 using System.Text;
 using HKW.SourceGeneratorUtils;
 using Microsoft.CodeAnalysis;
@@ -11,181 +9,238 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace HKW.SourceGenerator;
 
+/// <summary>
+/// 示例增量源生成器
+/// </summary>
 [Generator]
-internal partial class Generator : IIncrementalGenerator
+public sealed class Generator : IIncrementalGenerator
 {
+    private static readonly GeneratorContext Context = GeneratorContext.ForType<Generator>();
+
+    private const string AttributeFullName = "HKW.SourceGenerator.SourceGeneratorTestAttribute";
+
+    // 示例生成器不作为分析器包发布, 无需跟踪诊断发布版本
+#pragma warning disable RS2008
+    private static readonly DiagnosticDescriptor UnsupportedTarget = new(
+        "HKW001",
+        "Unsupported source generator target",
+        "'{0}' must be a top-level, non-generic, non-static partial class, not a record or file-local type",
+        "Usage",
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+    private static readonly DiagnosticDescriptor ConflictingName = new(
+        "HKW002",
+        "Generated member name conflict",
+        "Cannot generate '{1}' because its name conflicts with the type '{0}' or one of its declared members",
+        "Usage",
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true
+    );
+#pragma warning restore RS2008
+
+    private const string SummaryName = "GeneratedSummary";
+
+    /// <inheritdoc/>
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
-        GeneratorHelper.Initialize();
-        var compilation = context.CompilationProvider.Select(static (c, _) => c);
+        var candidates = context.SyntaxProvider.ForAttributeWithMetadataName(
+            AttributeFullName,
+            predicate: static (node, _) =>
+                node is ClassDeclarationSyntax or RecordDeclarationSyntax,
+            transform: static (ctx, _) => ExtractModel(ctx)
+        );
+        var diagnostics = candidates.Where(static c => c.Warning is not null);
+        context.RegisterSourceOutput(diagnostics, static (spc, c) =>
+            spc.ReportDiagnostic(c.Warning!)
+        );
 
-        context.RegisterSourceOutput(
-            compilation,
-            static (spc, compilation) =>
+        var targets = candidates
+            .Where(static c => c.Model is not null)
+            .Select(static (c, _) => c.Model!)
+            .WithTrackingName("SourceGeneratorTestTargets");
+
+        context.RegisterSourceOutput(targets, static (spc, model) => EmitSource(spc, model));
+    }
+
+    private static (TargetClassModel? Model, Diagnostic? Warning) ExtractModel(
+        GeneratorAttributeSyntaxContext context
+    )
+    {
+        if (context.TargetSymbol is not INamedTypeSymbol { TypeKind: TypeKind.Class } classSymbol)
+            return default;
+
+        var attributeData = context.Attributes[0];
+        if (
+            context.TargetNode is not ClassDeclarationSyntax declaration
+            || declaration.Modifiers.Any(SyntaxKind.PartialKeyword) is false
+            || classSymbol.ContainingType is not null
+            || classSymbol.Arity != 0
+            || classSymbol.IsStatic
+            || classSymbol.IsFileLocal
+        )
+            return (null, Diagnostic.Create(UnsupportedTarget, MarkerLocation(), classSymbol.Name));
+
+        if (classSymbol.Name == SummaryName || classSymbol.GetMembers(SummaryName).IsEmpty is false)
+            return (
+                null,
+                Diagnostic.Create(ConflictingName, MarkerLocation(), classSymbol.Name, SummaryName)
+            );
+
+        Location MarkerLocation()
+        {
+            var marker = attributeData.ApplicationSyntaxReference;
+            return marker is null
+                ? context.TargetNode.GetLocation()
+                : Location.Create(marker.SyntaxTree, marker.Span);
+        }
+
+        var info = attributeData.GetInfo();
+        var s1 = info?.GetParamOrDefault("S1", info.GetParamOrDefault("s1", string.Empty))
+            ?? string.Empty;
+        var ints = info?.GetParams<int>("Ints") ?? Array.Empty<int>();
+        var ns = classSymbol.ContainingNamespace.IsGlobalNamespace
+            ? string.Empty
+            : classSymbol.ContainingNamespace.ToDisplayString();
+
+        var model = new TargetClassModel(
+            ns,
+            declaration.Identifier.Text,
+            classSymbol.GetSafeHintName(),
+            classSymbol.DeclaredAccessibility,
+            s1,
+            new EquatableArray<int>(ints)
+        );
+        return (model, null);
+    }
+
+    private static void EmitSource(SourceProductionContext spc, TargetClassModel model)
+    {
+        var sb = new StringBuilder();
+        using var stringWriter = new StringWriter(sb);
+        using var writer = new IndentedTextWriter(stringWriter);
+
+        writer.WriteLine("// <auto-generated />");
+        writer.WriteLine("#nullable enable");
+        writer.WriteLine();
+
+        if (string.IsNullOrWhiteSpace(model.Namespace) is false)
+        {
+            writer.WriteLine($"namespace {model.Namespace};");
+            writer.WriteLine();
+        }
+
+        var obj = new ObjectGenerateInfo(model.ClassName, ObjectGenerateType.PartialClass)
+        {
+            Accessibility = model.Accessibility,
+        };
+
+        var escapedS1 = GeneratorHelper.EscapeStringLiteral(model.S1);
+        obj.Members.Add(
+            new PropertyGenerateInfo("string", SummaryName, new PropertyGetMethodGenerateInfo())
             {
-                foreach (var syntaxTree in compilation.SyntaxTrees)
-                {
-                    ParseSyntaxTree(compilation, syntaxTree);
-                }
+                Accessibility = Accessibility.Public,
+                ExpressionBody = $"\"{escapedS1}:{model.Ints.Count}\"",
             }
         );
+
+        obj.WriteTo(writer, Context);
+        spc.AddSource(model.HintName, sb.ToString());
     }
 
-    private static void ParseSyntaxTree(Compilation compilation, SyntaxTree syntaxTree)
+    private sealed class TargetClassModel : IEquatable<TargetClassModel>
     {
-        var semanticModel = compilation.GetSemanticModel(syntaxTree);
-        var syntaxTreeInfo = new SyntaxTreeInfo(syntaxTree, semanticModel);
-        var declaredClasses = syntaxTree
-            .GetRoot()
-            .DescendantNodesAndSelf()
-            .OfType<ClassDeclarationSyntax>();
-        foreach (var declaredClass in declaredClasses)
+        public TargetClassModel(
+            string @namespace,
+            string className,
+            string hintName,
+            Accessibility accessibility,
+            string s1,
+            EquatableArray<int> ints
+        )
         {
-            var classSymbol = (INamedTypeSymbol)
-                ModelExtensions.GetDeclaredSymbol(syntaxTreeInfo.SemanticModel, declaredClass);
-            var att = classSymbol.GetFirstAttribute(typeof(SourceGeneratorTestAttribute).FullName);
-            if (att is not null)
-            {
-                var info = att.GetInfo();
-            }
-            //foreach (var property in classSymbol.GetMembers().OfType<IPropertySymbol>())
-            //{
-            //    var result = property.Type.GetTaskResult();
-            //    //if (property.Type.InheritedFrom(GeneratorHelper.TaskResultFullName))
-            //    //    Debug.WriteLine(property.Type.GetFullName());
-            //}
-            //if (
-            //    classSymbol
-            //        .GetAttributes()
-            //        .FirstOrDefault(x =>
-            //            x.AttributeClass.ToString() == typeof(SourceGeneratorTestAttribute).FullName
-            //        )
-            //    is not AttributeData attributeData
-            //)
-            //    continue;
-            //var stringStream = new StringWriter();
-            //var _writer = new IndentedTextWriter(stringStream);
-            //_writer.Write(
-            //    $$"""
-            //    using HKW.SourceGenerator;
-            //    namespace HKW.SourceGeneratorDemo;
-            //    partial class {{classSymbol.Name}}
-            //    {
+            Namespace = @namespace;
+            ClassName = className;
+            HintName = hintName;
+            Accessibility = accessibility;
+            S1 = s1;
+            Ints = ints;
+        }
 
-            //    """
-            //);
-            //var infos = new List<MethodGenerateInfo>();
-            //foreach (var property in classSymbol.GetMembers().OfType<IPropertySymbol>())
-            //{
-            //    var method = property.GetGetMethodContent();
-            //    if (method is not null)
-            //    {
-            //        var info = new MethodGenerateInfo(property.Type, $"{property.Name}Func", method)
-            //        {
-            //            Accessibility = Accessibility.Public,
-            //            Comment = """
-            //                /// aaaa
-            //                /// bbb
-            //                /// ccc
-            //                """,
-            //        };
-            //        infos.Add(info);
-            //    }
-            //}
-            //_writer.Indent++;
-            //foreach (var data in infos)
-            //{
-            //    data.WriteTo(_writer);
-            //}
-            //_writer.Indent--;
-            //_writer.WriteLine("}");
-            //GeneratorHelper.ProductionContext.AddSource(
-            //    $"TestSourceGenerator_{classSymbol.Name}.g.cs",
-            //    stringStream.ToString()
-            //);
-            //var dic = new AttributeParamDictionary(attributeData);
-            //Debug.WriteLine(dic);
+        public string Namespace { get; }
+
+        public string ClassName { get; }
+
+        public string HintName { get; }
+
+        public Accessibility Accessibility { get; }
+
+        public string S1 { get; }
+
+        public EquatableArray<int> Ints { get; }
+
+        public bool Equals(TargetClassModel? other)
+        {
+            if (other is null)
+                return false;
+
+            return Namespace == other.Namespace
+                && ClassName == other.ClassName
+                && HintName == other.HintName
+                && Accessibility == other.Accessibility
+                && S1 == other.S1
+                && Ints.Equals(other.Ints);
+        }
+
+        public override bool Equals(object? obj)
+        {
+            return obj is TargetClassModel other && Equals(other);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCodeHelper.Combine(Namespace, ClassName, HintName, Accessibility, S1, Ints);
         }
     }
-
-    //private static ClassInfo? ClassValidator(
-    //    AssemblyInfo assemblyInfo,
-    //    SyntaxTreeInfo syntaxTreeInfo,
-    //    ClassDeclarationSyntax declaredClass
-    //)
-    //{
-    //    var classSymbol = (INamedTypeSymbol)
-    //        ModelExtensions.GetDeclaredSymbol(syntaxTreeInfo.SemanticModel, declaredClass)!;
-    //    if (
-    //        classSymbol.AllInterfaces.Any(i => i.ToString() == TypeFullNames.IReactiveObject)
-    //        is false
-    //    )
-    //        return null; // 如果没有实现IReactiveObject接口,则跳过
-
-    //    // 如果不是分布类型,则触发异常
-    //    if (declaredClass.Modifiers.Any(SyntaxKind.PartialKeyword) is false)
-    //    {
-    //        var diagnostic = Diagnostic.Create(
-    //            Descriptors.NotPartialClass,
-    //            classSymbol.Locations[0]
-    //        );
-    //        assemblyInfo.ProductionContext.ReportDiagnostic(diagnostic);
-    //        return null;
-    //    }
-    //    var classNamespace = classSymbol.ContainingNamespace.ToString();
-    //    var typeName = declaredClass.Identifier.ValueText;
-    //    var usings = ((CompilationUnitSyntax)syntaxTreeInfo.SyntaxTree.GetRoot()).Usings;
-    //    var classInfo = new ClassInfo
-    //    {
-    //        Name = typeName,
-    //        Namespace = classNamespace,
-    //        Usings = usings,
-    //        DeclarationSyntax = declaredClass,
-    //    };
-
-    //    // 如果实现了ReactiveObjectX,则标记
-    //    if (classSymbol.InheritedFrom(TypeFullNames.ReactiveObjectX))
-    //        classInfo.IsReactiveObjectX = true;
-
-    //    // 分析所有成员
-    //    foreach (var member in declaredClass.Members)
-    //    {
-    //        if (member is MethodDeclarationSyntax methodSyntax)
-    //        {
-    //            methodSyntax.GetLocation();
-    //            var methodSymbol = (IMethodSymbol)
-    //                ModelExtensions.GetDeclaredSymbol(syntaxTreeInfo.SemanticModel, methodSyntax)!;
-    //            classInfo.MethodSymbols.Add(new(methodSyntax, methodSymbol));
-    //        }
-    //        else if (member is PropertyDeclarationSyntax propertySyntax)
-    //        {
-    //            var propertySymbol = (IPropertySymbol)
-    //                ModelExtensions.GetDeclaredSymbol(
-    //                    syntaxTreeInfo.SemanticModel,
-    //                    propertySyntax
-    //                )!;
-    //            classInfo.PropertySymbols.Add(new(propertySyntax, propertySymbol));
-    //        }
-    //    }
-    //    return classInfo;
-    //}
 }
 
+/// <summary>
+/// 示例源生成器特性
+/// </summary>
+[AttributeUsage(AttributeTargets.Class)]
 public class SourceGeneratorTestAttribute : Attribute
 {
+    /// <summary>
+    /// 初始化示例特性
+    /// </summary>
     public SourceGeneratorTestAttribute() { }
 
+    /// <summary>
+    /// 初始化示例特性
+    /// </summary>
+    /// <param name="s1">参数 1</param>
     public SourceGeneratorTestAttribute(string s1)
     {
         S1 = s1;
     }
 
+    /// <summary>
+    /// 初始化示例特性
+    /// </summary>
+    /// <param name="s1">参数 1</param>
+    /// <param name="s2">参数 2</param>
     public SourceGeneratorTestAttribute(string s1, string s2)
     {
         S1 = s1;
         S2 = s2;
     }
 
+    /// <summary>
+    /// 初始化示例特性
+    /// </summary>
+    /// <param name="s1">参数 1</param>
+    /// <param name="s2">参数 2</param>
+    /// <param name="s3">参数 3</param>
     public SourceGeneratorTestAttribute(string s1, string s2, string s3)
     {
         S1 = s1;
@@ -193,9 +248,23 @@ public class SourceGeneratorTestAttribute : Attribute
         S3 = s3;
     }
 
+    /// <summary>
+    /// 字符串属性 1
+    /// </summary>
     public string S1 { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 字符串属性 2
+    /// </summary>
     public string S2 { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 字符串属性 3
+    /// </summary>
     public string S3 { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 整数数组属性
+    /// </summary>
     public int[] Ints { get; set; } = [];
 }

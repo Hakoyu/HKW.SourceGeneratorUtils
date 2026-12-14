@@ -1,0 +1,37 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MSTest" Version="4.5.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
+    <!-- 测试宿主在 net10.0 上运行 C# 13+ (如 partial properties) 内存编译测试, 保持高版本 Roslyn -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile
+      Include="..\HKW.SourceGeneratorUtils\**\*.cs"
+      Exclude="..\HKW.SourceGeneratorUtils\obj\**\*.cs;..\HKW.SourceGeneratorUtils\bin\**\*.cs"
+      Link="HKW.SourceGeneratorUtils\%(RecursiveDir)%(Filename)%(Extension)"
+    />
+    <Compile
+      Include="..\HKW.SourceGeneratorUtils.Testing\**\*.cs"
+      Exclude="..\HKW.SourceGeneratorUtils.Testing\obj\**\*.cs;..\HKW.SourceGeneratorUtils.Testing\bin\**\*.cs"
+      Link="HKW.SourceGeneratorUtils.Testing\%(RecursiveDir)%(Filename)%(Extension)"
+    />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference
+      Include="..\HKW.SourceGenerator\HKW.SourceGenerator.csproj"
+      OutputItemType="Analyzer"
+      ReferenceOutputAssembly="true"
+    />
+  </ItemGroup>
+</Project>

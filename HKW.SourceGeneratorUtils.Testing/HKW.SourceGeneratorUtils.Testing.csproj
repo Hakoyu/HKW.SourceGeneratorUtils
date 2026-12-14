@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>10</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <DevelopmentDependency>true</DevelopmentDependency>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'"
+      >true</GeneratePackageOnBuild>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <PackageDescription>Source-only testing helpers for HKW.SourceGeneratorUtils (compilation and GenerateInfo reflection verification).</PackageDescription>
+    <PackageTags>SourceGenerator;Roslyn;Testing;SourceOnly;HKW</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <!-- 打包 Testing 自身所有源码文件, 避免与主包 contentFiles 重复 -->
+    <Compile
+      Update="**\*.cs"
+      Pack="true"
+      PackagePath="contentFiles\cs\any\HKW.SourceGeneratorUtils.Testing\%(RecursiveDir)%(Filename)%(Extension)"
+      PackageCopyToOutput="false"
+      PackageFlatten="false"
+    />
+    <!-- 本地编译校验阶段直接编入主包源码 (不打入 Testing 包) -->
+    <Compile
+      Include="..\HKW.SourceGeneratorUtils\**\*.cs"
+      Exclude="..\HKW.SourceGeneratorUtils\obj\**\*.cs;..\HKW.SourceGeneratorUtils\bin\**\*.cs"
+      Link="SharedUtils\%(RecursiveDir)%(Filename)%(Extension)"
+      Pack="false"
+    />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 显式声明对主包的 NuGet 依赖 (不把主包 DLL 编入引用, 由 Pack 生成 nuspec 依赖项) -->
+    <ProjectReference
+      Include="..\HKW.SourceGeneratorUtils\HKW.SourceGeneratorUtils.csproj"
+      ReferenceOutputAssembly="true"
+      PrivateAssets="none"
+    />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />
+    <PackageReference
+      Include="Microsoft.CodeAnalysis.Analyzers"
+      Version="3.3.4"
+      PrivateAssets="all"
+    />
+  </ItemGroup>
+</Project>

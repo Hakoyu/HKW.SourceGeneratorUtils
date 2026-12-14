@@ -1,41 +1,37 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Version>0.2.3</Version>
     <TargetFramework>netstandard2.0</TargetFramework>
-    <LangVersion>latest</LangVersion>
-    <Company>HKW</Company>
-    <Authors>HKW</Authors>
-    <PackageDescription>SourceGenerator</PackageDescription>
-    <PackageTags>SourceGenerator</PackageTags>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <LangVersion>10</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <DevelopmentDependency>true</DevelopmentDependency>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'"
+      >true</GeneratePackageOnBuild>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <PackageDescription>Source-only Roslyn source generator utilities (compiled directly into consuming generator assemblies with zero runtime DLL dependency).</PackageDescription>
+    <PackageTags>SourceGenerator;Roslyn;SourceOnly;HKW</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
-  <PropertyGroup>
-    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
-    <Deterministic>true</Deterministic>
-    <PathMap Condition="'$(SolutionDir)' != ''">$(SolutionDir)=/_/</PathMap>
-    <PathMap Condition="'$(SolutionDir)' == ''"
-      >$(MSBuildProjectDirectory)=/_/$(AssemblyName)/</PathMap
-    >
-  </PropertyGroup>
-
   <ItemGroup>
-    <None Include="..\README.md">
-      <Pack>True</Pack>
-      <PackagePath>\</PackagePath>
-    </None>
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <Compile
+      Update="**\*.cs"
+      Pack="true"
+      PackagePath="contentFiles\cs\any\HKW.SourceGeneratorUtils\%(RecursiveDir)%(Filename)%(Extension)"
+      PackageCopyToOutput="false"
+      PackageFlatten="false"
+    />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />
     <PackageReference
       Include="Microsoft.CodeAnalysis.Analyzers"
-      Version="5.9.0"
+      Version="3.3.4"
       PrivateAssets="all"
     />
   </ItemGroup>

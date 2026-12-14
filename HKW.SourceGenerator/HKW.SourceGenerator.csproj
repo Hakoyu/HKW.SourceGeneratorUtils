@@ -2,33 +2,28 @@
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
-    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
     <CompilerGeneratedFilesOutputPath>Generated</CompilerGeneratedFilesOutputPath>
-    <EnforceExtendedAnalyzerRules>false</EnforceExtendedAnalyzerRules>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <IsRoslynComponent>true</IsRoslynComponent>
-    <LangVersion>latest</LangVersion>
-    <ImplicitUsings>enable</ImplicitUsings>
     <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageDescription>A SourceGenerator Utils.</PackageDescription>
-    <PackageTags>SourceGenerator</PackageTags>
+    <IsPackable>false</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />
     <PackageReference
       Include="Microsoft.CodeAnalysis.Analyzers"
-      Version="5.9.0"
+      Version="3.3.4"
       PrivateAssets="all"
     />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference
-      Include="..\HKW.SourceGeneratorUtils\HKW.SourceGeneratorUtils.csproj"
-      OutputItemType="Analyzer"
-      ReferenceOutputAssembly="true"
+    <!-- 模拟源码包引用, 直接编入源码 -->
+    <Compile
+      Include="..\HKW.SourceGeneratorUtils\**\*.cs"
+      Exclude="..\HKW.SourceGeneratorUtils\obj\**\*.cs;..\HKW.SourceGeneratorUtils\bin\**\*.cs"
+      Link="HKW.SourceGeneratorUtils\%(RecursiveDir)%(Filename)%(Extension)"
     />
   </ItemGroup>
 </Project>
