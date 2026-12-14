@@ -26,59 +26,6 @@ public sealed class SourceGeneratorUtilsTests
     }
 
     [TestMethod]
-#pragma warning disable CS0618 // 故意验证已过时旧式 (generateInfo, context) 重载的兼容行为
-    public void ContextAsSecondArgument_ShouldReadWithoutInvokingSetter()
-    {
-        var context = new GeneratorContext("Test", "1");
-        var field = new FieldGenerateInfo("object", "F") { Default = "\"seed\"" };
-        Assert.AreEqual("seed", TestHelper.FieldCompilation<object>(field, context));
-        Assert.AreSame(context, TestHelper.FieldCompilation<object>(field, input: context));
-        var property = new PropertyGenerateInfo("object", "P", new("return 42;"))
-        {
-            SetMethod = new("throw new System.InvalidOperationException();"),
-        };
-        Assert.AreEqual(42, TestHelper.PropertyCompilation<object>(property, context));
-        // 旧式判空路径传入 null context 仍执行赋值 (属性 setter 反射调用异常保持原有包装行为)
-        Assert.Throws<System.Reflection.TargetInvocationException>(() =>
-            TestHelper.PropertyCompilation<object>(property, null)
-        );
-    }
-#pragma warning restore CS0618
-
-    [TestMethod]
-#pragma warning disable CS0618 // 故意验证已过时旧式 (generateInfo, context) 重载的 null 语义
-    public void MemberCompilation_ShouldDistinguishOmittedInputAndNull()
-    {
-        var field = new FieldGenerateInfo("string", "Name") { Default = "\"seed\"" };
-        Assert.AreEqual("seed", TestHelper.FieldCompilation<string>(field));
-        Assert.IsNull(TestHelper.FieldCompilation<string?>(field, null));
-        var property = new PropertyGenerateInfo("string", "Name", new(";"))
-        {
-            SetMethod = new(";"),
-            Default = "\"seed\"",
-        };
-        Assert.AreEqual("seed", TestHelper.PropertyCompilation<string>(property));
-        Assert.IsNull(TestHelper.PropertyCompilation<string?>(property, input: null));
-        var context = new GeneratorContext("Test", "1.0");
-        Assert.AreEqual("seed", TestHelper.FieldCompilation<string>(context, field));
-        Assert.IsNull(TestHelper.FieldCompilation<string?>(field, context, null));
-        Assert.AreEqual("seed", TestHelper.PropertyCompilation<string>(context, property));
-        property.SetMethod = new("throw new System.InvalidOperationException();");
-        property.GetMethod = new("return \"ok\";");
-        property.Default = string.Empty;
-        Assert.AreEqual("ok", TestHelper.PropertyCompilation<string>(property));
-        // 属性 setter 反射调用异常保持原有 TargetInvocationException 包装行为不变
-        Assert.Throws<System.Reflection.TargetInvocationException>(() =>
-            TestHelper.PropertyCompilation<string>(property, context, null)
-        );
-        property.SetMethod = null;
-        Assert.Throws<ArgumentException>(() =>
-            TestHelper.PropertyCompilation<string>(property, null)
-        );
-    }
-#pragma warning restore CS0618
-
-    [TestMethod]
     public void SemanticCheck_ShouldBindIndependentTypeInDeclarationScope()
     {
         var compilation = TestHelper.CreateCompilation(

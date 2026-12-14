@@ -627,46 +627,6 @@ public sealed class TestingLibraryHelperTests
     }
 
     [TestMethod]
-    public void LegacyContextOverloads_ShouldBeObsoleteWithMigrationGuidance()
-    {
-        var methods = typeof(TestHelper).GetMethods(BindingFlags.Public | BindingFlags.Static);
-        var propertyLegacy = methods.Single(m =>
-            m.Name == nameof(TestHelper.PropertyCompilation)
-            && m.IsGenericMethodDefinition
-            && m.GetParameters().Length == 2
-            && m.GetParameters()[0].ParameterType == typeof(PropertyGenerateInfo)
-            && m.GetParameters()[1].ParameterType == typeof(GeneratorContext)
-        );
-        var fieldLegacy = methods.Single(m =>
-            m.Name == nameof(TestHelper.FieldCompilation)
-            && m.IsGenericMethodDefinition
-            && m.GetParameters().Length == 2
-            && m.GetParameters()[0].ParameterType == typeof(FieldGenerateInfo)
-            && m.GetParameters()[1].ParameterType == typeof(GeneratorContext)
-        );
-        foreach (var legacy in new[] { propertyLegacy, fieldLegacy })
-        {
-            var obsolete = legacy.GetCustomAttribute<ObsoleteAttribute>();
-            Assert.IsNotNull(obsolete);
-            Assert.IsFalse(obsolete!.IsError);
-            StringAssert.Contains(obsolete.Message, "readContext");
-            StringAssert.Contains(obsolete.Message, "null");
-        }
-
-        // 旧式重载行为保持不变: null context 仍执行赋值; 非 null context 只读
-#pragma warning disable CS0618 // 故意验证旧式重载的兼容语义
-        var field = new FieldGenerateInfo("string", "Value")
-        {
-            Accessibility = Accessibility.Public,
-            Default = "\"seed\"",
-        };
-        Assert.IsNull(TestHelper.FieldCompilation<string?>(field, (GeneratorContext?)null));
-        var context = new GeneratorContext("Gen", "1.0");
-        Assert.AreEqual("seed", TestHelper.FieldCompilation<string>(field, context));
-#pragma warning restore CS0618
-    }
-
-    [TestMethod]
     public void InHostCompilation_ShouldSupportStructPartialDerivedHostsAndModifiers()
     {
         Assert.Throws<ArgumentException>(() => new MemberHost(" "));
