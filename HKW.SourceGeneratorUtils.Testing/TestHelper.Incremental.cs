@@ -998,4 +998,241 @@ internal sealed class GeneratorRunTestResult
         TestHelper.ThrowIfGeneratorFailed(RunResult, 1);
         DiagnosticException.ThrowIfErrors(OutputCompilation.GetDiagnostics(CancellationToken.None));
     }
+
+    /// <summary>
+    /// 复用当前 GeneratorDriver 在更新后的编译上执行增量重跑 (用于验证编辑后的重新计算与增量缓存)
+    /// </summary>
+    /// <param name="updatedCompilation">更新后的编译对象</param>
+    /// <returns>新的运行结果</returns>
+    public GeneratorRunTestResult RunAgain(CSharpCompilation updatedCompilation)
+    {
+        if (updatedCompilation is null)
+            throw new ArgumentNullException(nameof(updatedCompilation));
+
+        var updatedDriver = (CSharpGeneratorDriver)
+            Driver.RunGeneratorsAndUpdateCompilation(
+                updatedCompilation,
+                out var outputCompilation,
+                out var diagnostics
+            );
+        return new GeneratorRunTestResult(
+            updatedDriver,
+            updatedDriver.GetRunResult(),
+            outputCompilation,
+            diagnostics
+        );
+    }
+
+    /// <summary>
+    /// 断言指定跟踪步骤存在且其所有输出原因均落在允许集合内
+    /// </summary>
+    /// <param name="stepName">跟踪步骤名称</param>
+    /// <param name="allowedReasons">允许的增量步骤运行原因</param>
+    /// <exception cref="GenerateInfoException">步骤缺失, 无输出或包含不允许的运行原因时抛出</exception>
+    public void AssertStepReasons(string stepName, params IncrementalStepRunReason[] allowedReasons)
+    {
+        if (string.IsNullOrWhiteSpace(stepName))
+            throw new ArgumentException(
+                "Step name cannot be null or whitespace.",
+                nameof(stepName)
+            );
+        if (allowedReasons is null || allowedReasons.Length == 0)
+            throw new ArgumentException("Allowed reasons cannot be empty.", nameof(allowedReasons));
+
+        var foundStep = false;
+        var outputCount = 0;
+        var invalidReasons = new List<IncrementalStepRunReason>();
+
+        foreach (var genResult in RunResult.Results)
+        {
+            var hasTracked = genResult.TrackedSteps.TryGetValue(stepName, out var steps);
+            if (hasTracked is false)
+                hasTracked = genResult.TrackedOutputSteps.TryGetValue(stepName, out steps);
+            if (hasTracked is false)
+                continue;
+
+            foundStep = true;
+            foreach (var step in steps)
+            {
+                foreach (var output in step.Outputs)
+                {
+                    outputCount++;
+                    if (Array.IndexOf(allowedReasons, output.Reason) < 0)
+                        invalidReasons.Add(output.Reason);
+                }
+            }
+        }
+
+        if (foundStep is false)
+        {
+            throw new GenerateInfoException(
+                $"Tracked incremental step '{stepName}' was not recorded by the generator."
+            );
+        }
+
+        if (outputCount == 0)
+        {
+            throw new GenerateInfoException(
+                $"Tracked incremental step '{stepName}' produced zero outputs."
+            );
+        }
+
+        if (invalidReasons.Count > 0)
+        {
+            throw new GenerateInfoException(
+                $"Tracked incremental step '{stepName}' produced unexpected reason(s): [{string.Join(", ", invalidReasons)}]. Expected one of: [{string.Join(", ", allowedReasons)}]."
+            );
+        }
+    }
+
+    /// <summary>
+    /// 获取生成器产生的匹配指定 ID 的全部诊断
+    /// </summary>
+    /// <param name="diagnosticId">诊断 ID</param>
+    /// <returns>匹配的诊断数组</returns>
+    public ImmutableArray<Diagnostic> GetDiagnostics(string diagnosticId)
+    {
+        if (string.IsNullOrWhiteSpace(diagnosticId))
+            throw new ArgumentException(
+                "Diagnostic ID cannot be null or whitespace.",
+                nameof(diagnosticId)
+            );
+
+        var builder = ImmutableArray.CreateBuilder<Diagnostic>();
+        for (var i = 0; i < Diagnostics.Length; i++)
+        {
+            if (string.Equals(Diagnostics[i].Id, diagnosticId, StringComparison.Ordinal))
+                builder.Add(Diagnostics[i]);
+        }
+        return builder.ToImmutable();
+    }
+
+    /// <summary>
+    /// 断言生成器至少报告了一条匹配指定条件的诊断, 并返回首个匹配项
+    /// </summary>
+    /// <param name="diagnosticId">诊断 ID</param>
+    /// <param name="severity">可选期望严重级别</param>
+    /// <param name="expectedSpanText">可选期望命中的源码片段文本</param>
+    /// <param name="messageContains">可选期望消息包含的若干子串</param>
+    /// <returns>首个匹配的诊断</returns>
+    /// <exception cref="GenerateInfoException">未找到满足全部条件的诊断时抛出</exception>
+    public Diagnostic AssertHasDiagnostic(
+        string diagnosticId,
+        DiagnosticSeverity? severity = null,
+        string? expectedSpanText = null,
+        params string[]? messageContains
+    )
+    {
+        var matches = GetDiagnostics(diagnosticId);
+        if (matches.IsEmpty)
+        {
+            var actual = Diagnostics.IsEmpty
+                ? "<none>"
+                : string.Join(", ", Diagnostics.Select(static d => d.Id));
+            throw new GenerateInfoException(
+                $"Expected generator diagnostic '{diagnosticId}', but none was reported. Actual diagnostics: [{actual}]."
+            );
+        }
+
+        foreach (var diagnostic in matches)
+        {
+            if (severity.HasValue && diagnostic.Severity != severity.Value)
+                continue;
+
+            if (expectedSpanText is not null)
+            {
+                var spanText = ExtractLocationSpanText(diagnostic.Location);
+                if (
+                    spanText is null
+                    || spanText.IndexOf(expectedSpanText, StringComparison.Ordinal) < 0
+                )
+                    continue;
+            }
+
+            if (messageContains is not null && messageContains.Length > 0)
+            {
+                var message = diagnostic.GetMessage();
+                var allMatched = true;
+                for (var i = 0; i < messageContains.Length; i++)
+                {
+                    if (
+                        string.IsNullOrEmpty(messageContains[i]) is false
+                        && message.IndexOf(messageContains[i], StringComparison.Ordinal) < 0
+                    )
+                    {
+                        allMatched = false;
+                        break;
+                    }
+                }
+                if (allMatched is false)
+                    continue;
+            }
+
+            return diagnostic;
+        }
+
+        throw new GenerateInfoException(
+            $"Generator reported diagnostic '{diagnosticId}' ({matches.Length} time(s)), but none matched the expected severity/location/message criteria. First actual: {matches[0]}"
+        );
+    }
+
+    /// <summary>
+    /// 断言生成器未报告指定 ID 的任何诊断
+    /// </summary>
+    /// <param name="diagnosticId">诊断 ID</param>
+    /// <exception cref="GenerateInfoException">存在匹配诊断时抛出</exception>
+    public void AssertNoDiagnostic(string diagnosticId)
+    {
+        var matches = GetDiagnostics(diagnosticId);
+        if (matches.IsEmpty is false)
+        {
+            throw new GenerateInfoException(
+                $"Expected no generator diagnostic '{diagnosticId}', but found {matches.Length}: {matches[0]}"
+            );
+        }
+    }
+
+    private string? ExtractLocationSpanText(Location location)
+    {
+        if (location == Location.None)
+            return null;
+
+        if (location.SourceTree is { } sourceTree)
+            return sourceTree.GetText(CancellationToken.None).ToString(location.SourceSpan);
+
+        var filePath = location.GetLineSpan().Path;
+        var hasFilePath = string.IsNullOrEmpty(filePath) is false;
+        if (hasFilePath)
+        {
+            foreach (var tree in OutputCompilation.SyntaxTrees)
+            {
+                if (string.Equals(tree.FilePath, filePath, StringComparison.Ordinal) is false)
+                    continue;
+                var text = tree.GetText(CancellationToken.None);
+                if (location.SourceSpan.End <= text.Length)
+                    return text.ToString(location.SourceSpan);
+            }
+            return null;
+        }
+
+        // 未指定 SyntaxTree path (FilePath 为空) 时, 仅当恰有一棵非生成输入树时安全回退定位
+        var generatedSet = new HashSet<SyntaxTree>(GeneratedTrees);
+        SyntaxTree? singleInputTree = null;
+        foreach (var tree in OutputCompilation.SyntaxTrees)
+        {
+            if (generatedSet.Contains(tree))
+                continue;
+            if (singleInputTree is not null)
+                return null;
+            singleInputTree = tree;
+        }
+
+        if (singleInputTree is not null)
+        {
+            var text = singleInputTree.GetText(CancellationToken.None);
+            if (location.SourceSpan.End <= text.Length)
+                return text.ToString(location.SourceSpan);
+        }
+        return null;
+    }
 }

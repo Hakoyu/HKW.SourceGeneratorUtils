@@ -12,6 +12,22 @@ namespace HKW.SourceGeneratorUtils;
 internal static class IMethodSymbolExtensions
 {
     /// <summary>
+    /// 沿重写链回溯至最初声明的虚/抽象方法定义 (非重写方法返回其原始定义)
+    /// </summary>
+    /// <param name="methodSymbol">方法符号</param>
+    /// <returns>最初声明的方法定义</returns>
+    public static IMethodSymbol GetBaseDefinition(this IMethodSymbol methodSymbol)
+    {
+        if (methodSymbol is null)
+            throw new ArgumentNullException(nameof(methodSymbol));
+
+        var current = methodSymbol;
+        while (current.IsOverride && current.OverriddenMethod is not null)
+            current = current.OverriddenMethod;
+        return current.OriginalDefinition;
+    }
+
+    /// <summary>
     /// 构建无参调用语句 (支持仅有可选参数或 params 参数的方法)
     /// </summary>
     /// <param name="methodSymbol">方法</param>

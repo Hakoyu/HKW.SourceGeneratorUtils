@@ -34,6 +34,68 @@ internal static class SourceGeneratorExtensions
     }
 
     /// <summary>
+    /// 提取对象创建表达式 (同时兼容 new T(...) 与目标类型 new(...)) 的实参列表
+    /// </summary>
+    /// <param name="expression">表达式</param>
+    /// <returns>实参列表, 若不是对象创建表达式则返回 null</returns>
+    public static ArgumentListSyntax? GetObjectCreationArgumentList(
+        this ExpressionSyntax? expression
+    )
+    {
+        return expression switch
+        {
+            ImplicitObjectCreationExpressionSyntax implicitCreation =>
+                implicitCreation.ArgumentList,
+            ObjectCreationExpressionSyntax creation => creation.ArgumentList,
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// 提取内联数组或集合表达式 ([a, b], new[] { a, b }, new T[] { a, b }) 中的元素表达式列表
+    /// </summary>
+    /// <param name="expression">表达式</param>
+    /// <returns>元素表达式序列; 若不是可静态解析的内联数组/集合表达式 (或包含展开元素 ..x) 则返回 null</returns>
+    public static IReadOnlyList<ExpressionSyntax>? GetInlineArrayExpressions(
+        this ExpressionSyntax? expression
+    )
+    {
+        if (expression is CollectionExpressionSyntax collection)
+        {
+            var items = new List<ExpressionSyntax>(collection.Elements.Count);
+            for (var i = 0; i < collection.Elements.Count; i++)
+            {
+                if (collection.Elements[i] is not ExpressionElementSyntax element)
+                    return null;
+                items.Add(element.Expression);
+            }
+            return items;
+        }
+
+        if (expression is ArrayCreationExpressionSyntax array)
+        {
+            if (array.Initializer is null)
+                return null;
+            return ToExpressionList(array.Initializer.Expressions);
+        }
+
+        if (expression is ImplicitArrayCreationExpressionSyntax implicitArray)
+            return ToExpressionList(implicitArray.Initializer.Expressions);
+
+        return null;
+    }
+
+    private static IReadOnlyList<ExpressionSyntax> ToExpressionList(
+        SeparatedSyntaxList<ExpressionSyntax> expressions
+    )
+    {
+        var list = new List<ExpressionSyntax>(expressions.Count);
+        for (var i = 0; i < expressions.Count; i++)
+            list.Add(expressions[i]);
+        return list;
+    }
+
+    /// <summary>
     /// 从当前类型中查找第一个匹配成员
     /// </summary>
     /// <typeparam name="TMemberType">成员类型</typeparam>
@@ -269,7 +331,9 @@ internal static class SourceGeneratorExtensions
             PropertyMethodGenerateType.Get => "get",
             PropertyMethodGenerateType.Set => "set",
             PropertyMethodGenerateType.Init => "init",
-            _ => throw new NotSupportedException($"Unsupported property method type: {generateType}."),
+            _ => throw new NotSupportedException(
+                $"Unsupported property method type: {generateType}."
+            ),
         };
     }
 

@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
@@ -34,6 +35,164 @@ internal static class ITypeSymbolExtensions
     public static bool IsSpecialType(this ITypeSymbol symbol, SpecialType specialType)
     {
         return symbol.SpecialType == specialType;
+    }
+
+    /// <summary>
+    /// 是否为可空值类型 (System.Nullable&lt;T&gt;)
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <returns>是否为 Nullable&lt;T&gt;</returns>
+    public static bool IsNullableValueType(this ITypeSymbol symbol)
+    {
+        return symbol is INamedTypeSymbol named
+            && named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T;
+    }
+
+    /// <summary>
+    /// 是否为可空类型 (包含可空值类型 Nullable&lt;T&gt; 与显式标注的引用可空类型 T?)
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <returns>是否为可空类型</returns>
+    public static bool IsNullableType(this ITypeSymbol symbol)
+    {
+        return symbol.NullableAnnotation == NullableAnnotation.Annotated
+            || symbol.IsNullableValueType();
+    }
+
+    /// <summary>
+    /// 拆包可空类型 (若是 Nullable&lt;T&gt; 返回 T; 若 removeNullableAnnotation 为 true 则同时移除引用类型的可空注解)
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <param name="removeNullableAnnotation">是否同时移除引用类型的 NullableAnnotation.Annotated</param>
+    /// <returns>拆包后的类型符号</returns>
+    public static ITypeSymbol UnwrapNullable(
+        this ITypeSymbol symbol,
+        bool removeNullableAnnotation = false
+    )
+    {
+        if (symbol is null)
+            throw new ArgumentNullException(nameof(symbol));
+
+        if (
+            symbol is INamedTypeSymbol named
+            && named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+        )
+            return named.TypeArguments[0];
+
+        if (removeNullableAnnotation && symbol.NullableAnnotation == NullableAnnotation.Annotated)
+            return symbol.WithNullableAnnotation(NullableAnnotation.NotAnnotated);
+
+        return symbol;
+    }
+
+    /// <summary>
+    /// 获取类型所属命名空间字符串, 位于全局命名空间时返回 null
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <returns>命名空间或 null</returns>
+    public static string? GetNamespaceOrNull(this ITypeSymbol symbol)
+    {
+        if (symbol is null)
+            throw new ArgumentNullException(nameof(symbol));
+
+        return symbol.ContainingNamespace is null || symbol.ContainingNamespace.IsGlobalNamespace
+            ? null
+            : symbol.ContainingNamespace.ToDisplayString();
+    }
+
+    /// <summary>
+    /// 尝试提取类型自身或其实现的接口/基类匹配指定泛型定义时的闭合类型实参列表
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <param name="genericTypeFullName">泛型类型或接口全名 (例如 System.Collections.Generic.IEnumerable&lt;T&gt; 或 System.Collections.Generic.IEnumerable`1)</param>
+    /// <param name="typeArguments">闭合的类型实参列表</param>
+    /// <returns>是否匹配成功</returns>
+    public static bool TryGetGenericTypeArguments(
+        this ITypeSymbol symbol,
+        string genericTypeFullName,
+        out ImmutableArray<ITypeSymbol> typeArguments
+    )
+    {
+        if (symbol is null)
+            throw new ArgumentNullException(nameof(symbol));
+        if (genericTypeFullName is null)
+            throw new ArgumentNullException(nameof(genericTypeFullName));
+
+        var normalized = NormalizeTypeNameForComparison(genericTypeFullName, out var isGlobal);
+
+        if (
+            symbol is INamedTypeSymbol namedSelf
+            && MatchesTypeName(namedSelf, normalized, isGlobal)
+        )
+        {
+            typeArguments = namedSelf.TypeArguments;
+            return true;
+        }
+
+        var matchedBase = GetBaseTypeCore(symbol, normalized, isGlobal);
+        if (matchedBase is not null)
+        {
+            typeArguments = matchedBase.TypeArguments;
+            return true;
+        }
+
+        var interfaces = symbol.AllInterfaces;
+        for (var i = 0; i < interfaces.Length; i++)
+        {
+            if (MatchesTypeName(interfaces[i], normalized, isGlobal))
+            {
+                typeArguments = interfaces[i].TypeArguments;
+                return true;
+            }
+        }
+
+        typeArguments = ImmutableArray<ITypeSymbol>.Empty;
+        return false;
+    }
+
+    /// <summary>
+    /// 按符号匹配尝试提取类型自身或其实现的接口/基类匹配指定泛型定义时的闭合类型实参列表
+    /// </summary>
+    /// <param name="symbol">类型符号</param>
+    /// <param name="genericTypeSymbol">目标泛型类型或接口定义符号</param>
+    /// <param name="typeArguments">闭合的类型实参列表</param>
+    /// <returns>是否匹配成功</returns>
+    public static bool TryGetGenericTypeArguments(
+        this ITypeSymbol symbol,
+        INamedTypeSymbol genericTypeSymbol,
+        out ImmutableArray<ITypeSymbol> typeArguments
+    )
+    {
+        if (symbol is null)
+            throw new ArgumentNullException(nameof(symbol));
+        if (genericTypeSymbol is null)
+            throw new ArgumentNullException(nameof(genericTypeSymbol));
+
+        var matchedBase = GetBaseType(symbol, genericTypeSymbol);
+        if (matchedBase is not null)
+        {
+            typeArguments = matchedBase.TypeArguments;
+            return true;
+        }
+
+        if (
+            symbol is INamedTypeSymbol namedSelf
+            && MatchesNamedTypeSymbol(namedSelf, genericTypeSymbol)
+        )
+        {
+            typeArguments = namedSelf.TypeArguments;
+            return true;
+        }
+
+        var matchedInterface = GetInterface(symbol, genericTypeSymbol);
+        if (matchedInterface is not null)
+        {
+            typeArguments = matchedInterface.TypeArguments;
+            return true;
+        }
+
+        typeArguments = ImmutableArray<ITypeSymbol>.Empty;
+        return false;
     }
 
     /// <summary>
@@ -257,20 +416,14 @@ internal static class ITypeSymbolExtensions
         if (typeSymbol is null)
             throw new ArgumentNullException(nameof(typeSymbol));
 
-        var effectiveSuffix = suffix ?? string.Empty;
-        var baseName = SanitizeFileName(typeSymbol.GetUnderlineFullName());
-        if (maxLength < effectiveSuffix.Length + 16)
-            maxLength = effectiveSuffix.Length + 16;
-
         var identity = new StringBuilder();
         AppendTypeIdentity(identity, typeSymbol);
-        var hash = HashCodeHelper.ComputeDeterministicStringHash(identity.ToString());
-        var hashSuffix = "_" + hash.ToString("x8");
-        var keepLength = Math.Min(
-            baseName.Length,
-            maxLength - effectiveSuffix.Length - hashSuffix.Length
+        return GeneratorHelper.CreateSafeHintName(
+            typeSymbol.GetUnderlineFullName(),
+            identity.ToString(),
+            suffix,
+            maxLength
         );
-        return baseName.Substring(0, keepLength) + hashSuffix + effectiveSuffix;
     }
 
     private static void AppendTypeIdentity(StringBuilder identity, ITypeSymbol type)
@@ -446,6 +599,89 @@ internal static class ITypeSymbolExtensions
     }
 
     /// <summary>
+    /// 查找继承链中匹配指定名称的闭合基类 (含自身, 未找到时返回 null)
+    /// </summary>
+    /// <param name="typeSymbol">符号类型</param>
+    /// <param name="baseTypeFullName">基类全名 (支持泛型定义或闭合泛型名)</param>
+    /// <returns>匹配的基类符号, 或 null</returns>
+    public static INamedTypeSymbol? GetBaseType(
+        this ITypeSymbol typeSymbol,
+        string baseTypeFullName
+    )
+    {
+        if (typeSymbol is null)
+            throw new ArgumentNullException(nameof(typeSymbol));
+        if (baseTypeFullName is null)
+            throw new ArgumentNullException(nameof(baseTypeFullName));
+
+        var normalized = NormalizeTypeNameForComparison(baseTypeFullName, out var isGlobal);
+        return GetBaseTypeCore(typeSymbol, normalized, isGlobal);
+    }
+
+    private static INamedTypeSymbol? GetBaseTypeCore(
+        ITypeSymbol typeSymbol,
+        string normalized,
+        bool isGlobal
+    )
+    {
+        var currentType = typeSymbol;
+        while (currentType is not null)
+        {
+            if (
+                currentType is INamedTypeSymbol named
+                && MatchesTypeName(named, normalized, isGlobal)
+            )
+                return named;
+            currentType = currentType.BaseType;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 按符号匹配查找继承链中的闭合基类 (含自身, 支持开放泛型定义, 未找到时返回 null)
+    /// </summary>
+    /// <param name="typeSymbol">符号类型</param>
+    /// <param name="baseTypeSymbol">基类符号</param>
+    /// <returns>匹配的基类符号, 或 null</returns>
+    public static INamedTypeSymbol? GetBaseType(
+        this ITypeSymbol typeSymbol,
+        INamedTypeSymbol baseTypeSymbol
+    )
+    {
+        if (typeSymbol is null)
+            throw new ArgumentNullException(nameof(typeSymbol));
+        if (baseTypeSymbol is null)
+            throw new ArgumentNullException(nameof(baseTypeSymbol));
+
+        var currentType = typeSymbol;
+        while (currentType is not null)
+        {
+            if (
+                currentType is INamedTypeSymbol named
+                && MatchesNamedTypeSymbol(named, baseTypeSymbol)
+            )
+                return named;
+            currentType = currentType.BaseType;
+        }
+        return null;
+    }
+
+    private static bool MatchesNamedTypeSymbol(INamedTypeSymbol candidate, INamedTypeSymbol target)
+    {
+        if (SymbolEqualityComparer.Default.Equals(candidate, target))
+            return true;
+
+        var matchOriginalDefinition =
+            target.IsUnboundGenericType
+            || SymbolEqualityComparer.Default.Equals(target, target.OriginalDefinition);
+        return matchOriginalDefinition
+            && SymbolEqualityComparer.Default.Equals(
+                candidate.OriginalDefinition,
+                target.OriginalDefinition
+            );
+    }
+
+    /// <summary>
     /// 继承自基类类型
     /// </summary>
     /// <param name="typeSymbol">符号类型</param>
@@ -453,15 +689,7 @@ internal static class ITypeSymbolExtensions
     /// <returns>是否继承自</returns>
     public static bool InheritedFrom(this ITypeSymbol typeSymbol, string baseTypeFullName)
     {
-        var normalized = NormalizeTypeNameForComparison(baseTypeFullName, out var isGlobal);
-        var currentType = typeSymbol;
-        while (currentType is not null)
-        {
-            if (MatchesTypeName(currentType, normalized, isGlobal))
-                return true;
-            currentType = currentType.BaseType;
-        }
-        return false;
+        return GetBaseType(typeSymbol, baseTypeFullName) is not null;
     }
 
     /// <summary>
@@ -472,32 +700,7 @@ internal static class ITypeSymbolExtensions
     /// <returns>是否继承自</returns>
     public static bool InheritedFrom(this ITypeSymbol typeSymbol, INamedTypeSymbol baseTypeSymbol)
     {
-        if (baseTypeSymbol is null)
-            throw new ArgumentNullException(nameof(baseTypeSymbol));
-
-        var matchOriginalDefinition =
-            baseTypeSymbol.IsUnboundGenericType
-            || SymbolEqualityComparer.Default.Equals(
-                baseTypeSymbol,
-                baseTypeSymbol.OriginalDefinition
-            );
-        var targetDefinition = baseTypeSymbol.OriginalDefinition;
-        var currentType = typeSymbol;
-        while (currentType is not null)
-        {
-            if (SymbolEqualityComparer.Default.Equals(currentType, baseTypeSymbol))
-                return true;
-            if (
-                matchOriginalDefinition
-                && SymbolEqualityComparer.Default.Equals(
-                    currentType.OriginalDefinition,
-                    targetDefinition
-                )
-            )
-                return true;
-            currentType = currentType.BaseType;
-        }
-        return false;
+        return GetBaseType(typeSymbol, baseTypeSymbol) is not null;
     }
 
     internal static string NormalizeTypeNameForComparison(string typeFullName, out bool isGlobal)
@@ -637,13 +840,13 @@ internal static class ITypeSymbolExtensions
         return sb is null ? segment : sb.ToString();
     }
 
-    private static string SanitizeFileName(string name)
+    internal static string SanitizeFileName(string? name)
     {
         if (string.IsNullOrEmpty(name))
             return "_";
 
         StringBuilder? sb = null;
-        for (var i = 0; i < name.Length; i++)
+        for (var i = 0; i < name!.Length; i++)
         {
             var ch = name[i];
             var isInvalid =

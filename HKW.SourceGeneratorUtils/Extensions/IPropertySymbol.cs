@@ -2,7 +2,9 @@
 
 using System;
 using System.Text;
+using System.Threading;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace HKW.SourceGeneratorUtils;
@@ -12,6 +14,57 @@ namespace HKW.SourceGeneratorUtils;
 /// </summary>
 internal static class IPropertySymbolExtensions
 {
+    /// <summary>
+    /// 判断属性是否为自动实现属性 (同时支持源码分析与元数据程序集中的编译器生成后备字段)
+    /// </summary>
+    /// <param name="propertySymbol">属性符号</param>
+    /// <param name="cancellationToken">取消令牌</param>
+    /// <returns>是否为自动属性</returns>
+    public static bool IsAutoProperty(
+        this IPropertySymbol propertySymbol,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (propertySymbol is null)
+            throw new ArgumentNullException(nameof(propertySymbol));
+
+        if (
+            propertySymbol.IsIndexer
+            || propertySymbol.IsAbstract
+            || propertySymbol.ContainingType?.TypeKind == TypeKind.Interface
+            || propertySymbol.GetMethod is null
+        )
+            return false;
+
+        // C# 13 分部属性: 定义部 GetMethod.IsPartialDefinition 为 true (兼容 Roslyn 4.8+);
+        // 若已提供实现部则编译器生成的后备字段关联在 PartialImplementationPart 对应的属性符号上
+        if (propertySymbol.GetMethod.IsPartialDefinition)
+        {
+            var implGet = propertySymbol.GetMethod.PartialImplementationPart;
+            if (implGet?.AssociatedSymbol is not IPropertySymbol implProperty)
+                return false;
+            propertySymbol = implProperty;
+        }
+
+        // Roslyn 对所有自动属性 (含源码声明与元数据程序集) 均会在 ContainingType 中合成隐式后备字段并设置 AssociatedSymbol
+        if (propertySymbol.ContainingType is { } containingType)
+        {
+            var members = containingType.GetMembers();
+            for (var i = 0; i < members.Length; i++)
+            {
+                if (
+                    members[i] is IFieldSymbol field
+                    && field.IsImplicitlyDeclared
+                    && SymbolEqualityComparer.Default.Equals(field.AssociatedSymbol, propertySymbol)
+                )
+                    return true;
+            }
+            return false;
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// 获取 Get 方法体内容 (块体返回内部语句, 表达式体返回 return 或 throw 语句)
     /// </summary>

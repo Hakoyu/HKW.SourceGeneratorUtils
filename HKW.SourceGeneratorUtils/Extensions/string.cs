@@ -24,11 +24,95 @@ internal static class StringExtensions
 
     internal static string EscapeIdentifierIfKeyword(this string name)
     {
-        return
-            SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None
-            || SyntaxFacts.GetContextualKeywordKind(name) != SyntaxKind.None
-            ? "@" + name
-            : name;
+        return name.EscapeIdentifier(includeContextualKeywords: true);
+    }
+
+    /// <summary>
+    /// 若字符串为 C# 关键字, 则添加 @ 前缀进行转义 (默认仅转义保留关键字, 可选包含上下文关键字)
+    /// </summary>
+    /// <param name="identifier">标识符名称</param>
+    /// <param name="includeContextualKeywords">是否同时转义上下文关键字</param>
+    /// <returns>转义后的标识符</returns>
+    public static string EscapeIdentifier(
+        this string identifier,
+        bool includeContextualKeywords = false
+    )
+    {
+        if (string.IsNullOrEmpty(identifier) || identifier[0] == '@')
+            return identifier;
+
+        if (SyntaxFacts.GetKeywordKind(identifier) != SyntaxKind.None)
+            return "@" + identifier;
+
+        if (
+            includeContextualKeywords
+            && SyntaxFacts.GetContextualKeywordKind(identifier) != SyntaxKind.None
+        )
+            return "@" + identifier;
+
+        return identifier;
+    }
+
+    /// <summary>
+    /// 逐段转义成员访问路径中的 C# 保留关键字 (保留段尾 ! 空包容运算符与 ? 空条件运算符)
+    /// </summary>
+    /// <param name="accessPath">成员访问路径 (例如 User?.class!.event)</param>
+    /// <param name="includeContextualKeywords">是否同时转义上下文关键字</param>
+    /// <returns>转义后的成员访问路径</returns>
+    public static string EscapeAccessPath(
+        this string accessPath,
+        bool includeContextualKeywords = false
+    )
+    {
+        if (string.IsNullOrEmpty(accessPath))
+            return accessPath;
+
+        if (accessPath.IndexOf('.') < 0)
+            return EscapeAccessPathSegment(accessPath, includeContextualKeywords);
+
+        var segments = accessPath.Split('.');
+        for (var i = 0; i < segments.Length; i++)
+            segments[i] = EscapeAccessPathSegment(segments[i], includeContextualKeywords);
+        return string.Join(".", segments);
+    }
+
+    private static string EscapeAccessPathSegment(string segment, bool includeContextualKeywords)
+    {
+        if (string.IsNullOrEmpty(segment))
+            return segment;
+
+        var end = segment.Length;
+        while (end > 0 && (segment[end - 1] == '!' || segment[end - 1] == '?'))
+            end--;
+
+        if (end == segment.Length)
+            return segment.EscapeIdentifier(includeContextualKeywords);
+
+        var core = segment.Substring(0, end).EscapeIdentifier(includeContextualKeywords);
+        return core + segment.Substring(end);
+    }
+
+    /// <summary>
+    /// 将任意字符串 (如程序集名, 类型名片段) 净化为合法的 C# 标识符 (非法字符替换为 _, 首字符为数字时前置 _)
+    /// </summary>
+    /// <param name="value">原始字符串</param>
+    /// <param name="fallback">输入为 null 或空字符串时的默认返回值</param>
+    /// <returns>合法 C# 标识符</returns>
+    public static string SanitizeIdentifier(this string? value, string fallback = "_")
+    {
+        if (string.IsNullOrEmpty(value))
+            return string.IsNullOrEmpty(fallback) ? "_" : fallback;
+
+        var chars = new char[value!.Length];
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            chars[i] = char.IsLetterOrDigit(c) || c == '_' ? c : '_';
+        }
+        var sanitized = new string(chars);
+        if (char.IsDigit(sanitized[0]))
+            sanitized = "_" + sanitized;
+        return sanitized;
     }
 
     /// <summary>

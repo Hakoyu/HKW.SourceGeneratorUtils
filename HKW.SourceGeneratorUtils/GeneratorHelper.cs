@@ -147,7 +147,10 @@ internal static class GeneratorHelper
     public static string CreateGeneratedCodeAttributeName(string toolName, string? toolVersion)
     {
         if (string.IsNullOrWhiteSpace(toolName))
-            throw new ArgumentException("Tool name cannot be null or whitespace.", nameof(toolName));
+            throw new ArgumentException(
+                "Tool name cannot be null or whitespace.",
+                nameof(toolName)
+            );
 
         var escapedName = EscapeStringLiteral(toolName);
         var escapedVersion = EscapeStringLiteral(
@@ -178,7 +181,10 @@ internal static class GeneratorHelper
     internal static string? GetAssemblyVersionString(Assembly assembly)
     {
         var infoAttr = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
-        if (infoAttr is not null && string.IsNullOrWhiteSpace(infoAttr.InformationalVersion) is false)
+        if (
+            infoAttr is not null
+            && string.IsNullOrWhiteSpace(infoAttr.InformationalVersion) is false
+        )
         {
             var infoVersion = infoAttr.InformationalVersion.Trim();
             var plusIndex = infoVersion.IndexOf('+');
@@ -193,6 +199,35 @@ internal static class GeneratorHelper
             return fileAttr.Version.Trim();
 
         return assembly.GetName().Version?.ToString();
+    }
+
+    /// <summary>
+    /// 根据可读前缀与确定性身份构建安全的 HintName (仅截断可读前缀, 追加 8 位十六进制确定性摘要以降低冲突风险)
+    /// </summary>
+    /// <param name="readablePrefix">可读名称前缀</param>
+    /// <param name="identity">用于计算确定性摘要的原始身份文本 (区分大小写与分段边界)</param>
+    /// <param name="suffix">文件名后缀, 默认为 .g.cs</param>
+    /// <param name="maxLength">最大总长度 (不含路径), 默认为 120, 最小为后缀长度加 16</param>
+    /// <returns>安全的 HintName</returns>
+    public static string CreateSafeHintName(
+        string readablePrefix,
+        string identity,
+        string suffix = ".g.cs",
+        int maxLength = 120
+    )
+    {
+        var effectiveSuffix = suffix ?? string.Empty;
+        var baseName = ITypeSymbolExtensions.SanitizeFileName(readablePrefix);
+        if (maxLength < effectiveSuffix.Length + 16)
+            maxLength = effectiveSuffix.Length + 16;
+
+        var hash = HashCodeHelper.ComputeDeterministicStringHash(identity);
+        var hashSuffix = "_" + hash.ToString("x8");
+        var keepLength = Math.Min(
+            baseName.Length,
+            maxLength - effectiveSuffix.Length - hashSuffix.Length
+        );
+        return baseName.Substring(0, keepLength) + hashSuffix + effectiveSuffix;
     }
 
     /// <summary>
